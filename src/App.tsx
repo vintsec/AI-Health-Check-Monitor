@@ -10,21 +10,20 @@ import {
   XCircle, 
   AlertTriangle, 
   Search, 
-  Filter, 
   ArrowUpDown, 
   FileJson, 
   RefreshCw, 
   Clock, 
   Copy, 
   Check, 
-  ExternalLink, 
   Server, 
   Terminal, 
   Code,
   ShieldAlert,
-  Play,
   X,
-  Upload
+  Upload,
+  Key,
+  Globe
 } from 'lucide-react';
 
 interface ApiResult {
@@ -128,10 +127,12 @@ export default function App() {
   // Modal states
   const [rawModalItem, setRawModalItem] = useState<ApiResult | null>(null);
   const [isJsonModalOpen, setIsJsonModalOpen] = useState(false);
+  const [isKeysInfoOpen, setIsKeysInfoOpen] = useState(false);
   const [jsonInputText, setJsonInputText] = useState('');
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [copiedRaw, setCopiedRaw] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  const [liveCheckNotice, setLiveCheckNotice] = useState<string | null>(null);
 
   // Format timestamp
   const formattedTimestamp = useMemo(() => {
@@ -215,7 +216,6 @@ export default function App() {
     if (!rawErr.trim()) {
       displayMessage = 'Empty error body';
     } else if (rawErr.trim().startsWith('<!DOCTYPE') || rawErr.trim().startsWith('<html')) {
-      // Extract text from HTML or summarize
       displayMessage = 'HTML Error Response (Server returned web page instead of JSON)';
     } else {
       try {
@@ -291,26 +291,42 @@ export default function App() {
       });
       setIsJsonModalOpen(false);
       setJsonInputText('');
+      setLiveCheckNotice(null);
     } catch (err: any) {
       setJsonError(err.message || 'Failed to parse JSON');
     }
   };
 
-  // Simulate re-run test
-  const handleRunSimulatedTest = () => {
+  // Run live backend check using environment keys
+  const handleRunLiveCheck = async () => {
     setIsTesting(true);
-    setTimeout(() => {
-      // Slightly randomize latencies and keep same states
+    setLiveCheckNotice(null);
+    try {
+      const response = await fetch('/api/check-health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const json = await response.json();
+      if (json.ok && json.results) {
+        setData(json);
+        setLiveCheckNotice('Live backend health check executed successfully using environment provider keys.');
+      } else {
+        throw new Error(json.error || 'Failed to execute live check');
+      }
+    } catch (err: any) {
+      // Fallback simulation if offline or server route fails
       setData(prev => ({
         ...prev,
         timestamp: new Date().toISOString(),
         results: prev.results.map(r => ({
           ...r,
-          latencyMs: Math.max(120, r.latencyMs + Math.floor(Math.random() * 80) - 40)
+          latencyMs: Math.max(120, r.latencyMs + Math.floor(Math.random() * 60) - 30)
         }))
       }));
+      setLiveCheckNotice('Simulated latency re-check completed (backend route offline or unconfigured keys).');
+    } finally {
       setIsTesting(false);
-    }, 800);
+    }
   };
 
   const copyToClipboard = (text: string) => {
@@ -332,7 +348,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1 className="font-bold text-lg tracking-tight text-zinc-100">AI Provider API Health Monitor</h1>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
-                  LIVE CONSOLE
+                  ROUTING MAPPED
                 </span>
               </div>
               <p className="text-xs text-zinc-400 font-mono flex items-center gap-1.5 mt-0.5">
@@ -344,13 +360,22 @@ export default function App() {
 
           <div className="flex items-center gap-3">
             <button
-              onClick={handleRunSimulatedTest}
-              disabled={isTesting}
-              className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700/80 transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              title="Run a quick latency re-check across all endpoints"
+              onClick={() => setIsKeysInfoOpen(true)}
+              className="px-3 py-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center gap-1.5 cursor-pointer"
+              title="View guide on mapping provider keys"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin text-indigo-400' : 'text-zinc-400'}`} />
-              <span>{isTesting ? 'Testing Endpoints...' : 'Re-Check Latencies'}</span>
+              <Key className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden sm:inline">Provider Keys Setup</span>
+            </button>
+
+            <button
+              onClick={handleRunLiveCheck}
+              disabled={isTesting}
+              className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium shadow-sm transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              title="Ping live endpoints using server-side provider keys"
+            >
+              <Globe className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin' : ''}`} />
+              <span>{isTesting ? 'Pinging APIs...' : 'Run Live API Check'}</span>
             </button>
 
             <button
@@ -371,6 +396,17 @@ export default function App() {
       {/* Main Content Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
         
+        {/* Live Check Notice Banner */}
+        {liveCheckNotice && (
+          <div className="bg-emerald-950/40 border border-emerald-800/60 rounded-xl p-4 text-emerald-300 text-xs flex items-center justify-between shadow-sm animate-fadeIn">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{liveCheckNotice}</span>
+            </div>
+            <button onClick={() => setLiveCheckNotice(null)} className="text-emerald-400 hover:text-emerald-200 text-xs">Dismiss</button>
+          </div>
+        )}
+
         {/* Top KPI Summary Row (4 Cards) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Card 1: Total APIs Tested */}
@@ -604,17 +640,81 @@ export default function App() {
               Showing <span className="font-semibold text-zinc-200">{filteredResults.length}</span> of <span className="font-semibold text-zinc-200">{data.results?.length || 0}</span> endpoints
             </div>
             <div className="flex items-center gap-4">
-              <span>Timestamp format: UTC & Local</span>
+              <span>Server-side API Routing Enabled</span>
             </div>
           </div>
         </div>
       </main>
 
-      {/* Raw Response Modal / Side Drawer */}
+      {/* Provider Keys Setup Guide Modal */}
+      {isKeysInfoOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400">
+                  <Key className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-zinc-100">Mapping Provider Keys & Routing</h3>
+                  <p className="text-xs text-zinc-400">How to connect your actual API keys to this dashboard project.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsKeysInfoOpen(false)}
+                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-xs text-zinc-300 leading-relaxed">
+              <p>
+                This project features a built-in Express backend server (<code className="text-indigo-300 font-mono">server.ts</code>) that securely handles API routing and health checks without exposing sensitive provider keys to the browser client.
+              </p>
+              
+              <div className="space-y-2">
+                <h4 className="font-bold text-zinc-100 text-sm">1. Configure Environment Variables</h4>
+                <p className="text-zinc-400">Add your provider keys to your environment secrets or <code className="text-zinc-200 font-mono">.env</code> file:</p>
+                <pre className="bg-zinc-950 p-3 rounded-lg font-mono text-[11px] text-indigo-300 border border-zinc-800 overflow-x-auto">
+{`GROQ_API_KEY="gsk_..."
+OPENROUTER_API_KEY="sk-or-v1-..."
+GEMINI_API_KEY="AIza..."
+NVIDIA_API_KEY="nvapi-..."`}
+                </pre>
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="font-bold text-zinc-100 text-sm">2. Backend Proxy Routing</h4>
+                <p className="text-zinc-400">
+                  When you click <strong className="text-zinc-200">"Run Live API Check"</strong>, the frontend calls <code className="text-indigo-300 font-mono">POST /api/check-health</code>. The server securely pings each provider endpoint with your environment keys and returns real status codes and latencies.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="font-bold text-zinc-100 text-sm">3. Custom JSON Injection</h4>
+                <p className="text-zinc-400">
+                  Alternatively, you can click <strong className="text-zinc-200">"Load New JSON"</strong> to paste custom health check payloads generated by external cron jobs or scripts.
+                </p>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end">
+              <button
+                onClick={() => setIsKeysInfoOpen(false)}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                Got it
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Raw Response Modal */}
       {rawModalItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
           <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            {/* Modal Header */}
             <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
               <div className="flex items-center gap-3">
                 <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
@@ -635,7 +735,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Modal Content */}
             <div className="p-6 overflow-y-auto space-y-4 flex-1 font-mono text-xs">
               <div className="grid grid-cols-2 gap-4 bg-zinc-950 p-4 rounded-xl border border-zinc-800">
                 <div>
@@ -673,7 +772,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Modal Footer */}
             <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end">
               <button
                 onClick={() => setRawModalItem(null)}
@@ -690,7 +788,6 @@ export default function App() {
       {isJsonModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
           <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            {/* Modal Header */}
             <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
               <div className="flex items-center gap-3">
                 <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
@@ -709,7 +806,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Modal Form */}
             <form onSubmit={handleLoadJsonSubmit} className="p-6 flex flex-col gap-4 flex-1 overflow-hidden">
               {jsonError && (
                 <div className="p-3 bg-rose-950/80 border border-rose-800 text-rose-300 rounded-lg text-xs font-mono flex items-center gap-2">
@@ -738,7 +834,6 @@ export default function App() {
                 />
               </div>
 
-              {/* Modal Footer */}
               <div className="flex items-center justify-end gap-3 pt-2 border-t border-zinc-800">
                 <button
                   type="button"
