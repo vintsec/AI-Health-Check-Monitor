@@ -1,0 +1,6 @@
+{
+  "name": "AI Provider API Health Monitor",
+  "description": "Clean dark-mode developer console dashboard for monitoring multi-provider LLM API health, status codes, latencies, and error diagnostics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
