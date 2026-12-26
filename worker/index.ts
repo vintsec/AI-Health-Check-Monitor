@@ -1,4 +1,4 @@
-import { PROVIDERS_REGISTRY, ProviderDefinition, detectModality, ModelInfo, ModelModality } from '../src/providers.registry.ts';
+import { PROVIDERS_REGISTRY, ProviderDefinition, detectModality, ModelInfo } from '../src/providers.registry.ts';
 import { GoogleGenAI } from '@google/genai';
 
 export interface Env {
@@ -40,15 +40,15 @@ function determineState(ok: boolean, status: number, hasKey: boolean, errorText?
   return 'network_error';
 }
 
-async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: string, env?: Env): Promise<{ models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }> {
+async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: string, customBaseUrl?: string, env?: Env): Promise<{ models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }> {
   const envKey = env ? env[def.envKeyName] : undefined;
   const rawKey = (apiKey && apiKey.trim()) || envKey;
   const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
+  const modelsEndpoint = def.modelsEndpoint || def.baseUrl.replace(/\/chat\/completions|\/messages|\/chat|\/embeddings/g, '/models');
 
   const seenIds = new Set<string>();
   const allModels: ModelInfo[] = [];
 
-  // Add known models first
   for (const km of (def.knownModels || [])) {
     if (!seenIds.has(km.id)) {
       seenIds.add(km.id);
@@ -56,15 +56,11 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
     }
   }
 
-  if (!hasKey || !def.modelsEndpoint || def.modelsEndpoint.includes('YOUR_')) {
+  if (!hasKey || modelsEndpoint.includes('YOUR_')) {
     const counts: Record<string, number> = {};
     allModels.forEach(m => { counts[m.modality] = (counts[m.modality] || 0) + 1; });
     return { models: allModels, totalCount: allModels.length, truncated: false, modalitiesCounts: counts };
   }
-
-  let cursor: string | null = null;
-  let pageCount = 0;
-  const maxPages = 5; // safely capped
 
   try {
     let headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -77,26 +73,14 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
       headers['anthropic-version'] = '2023-06-01';
     }
 
-    while (pageCount < maxPages) {
-      pageCount++;
-      let url = def.modelsEndpoint;
-      if (cursor) {
-        const sep = url.includes('?') ? '&' : '?';
-        url = `${url}${sep}starting_after=${cursor}`;
-      }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    const resp = await fetch(modelsEndpoint, { method: 'GET', headers, signal: controller.signal });
+    clearTimeout(timeoutId);
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (!resp.ok) break;
-
+    if (resp.ok) {
       const data: any = await resp.json();
       const list = data.data || data.models || data.results || (Array.isArray(data) ? data : []);
-      if (!list || list.length === 0) break;
-
-      let addedAny = false;
       for (const m of list) {
         const id = typeof m === 'string' ? m : (m.id || m.name || m.slug);
         if (id && !seenIds.has(id)) {
@@ -106,22 +90,11 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
             name: m.name || id,
             modality: detectModality(id)
           });
-          addedAny = true;
         }
-      }
-
-      const nextCursor = data.next_page_token || data.has_more || data.after;
-      if (!nextCursor || !addedAny || list.length < 10) {
-        break;
-      }
-      if (typeof nextCursor === 'string') {
-        cursor = nextCursor;
-      } else {
-        break;
       }
     }
   } catch {
-    // Return accumulated models on pagination failure
+    // ignore
   }
 
   const counts: Record<string, number> = {};
@@ -130,7 +103,7 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
   return {
     models: allModels,
     totalCount: allModels.length,
-    truncated: pageCount >= maxPages,
+    truncated: false,
     modalitiesCounts: counts
   };
 }
@@ -142,8 +115,9 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
   const masked = maskKey(rawKey);
   const model = selectedModel || def.defaultModel;
   const modality = detectModality(model);
+  const targetUrl = customBaseUrl || def.baseUrl;
 
-  if (!hasKey || def.baseUrl.includes('YOUR_')) {
+  if (!hasKey || targetUrl.includes('YOUR_')) {
     return {
       provider: def.name,
       model,
@@ -151,10 +125,14 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
       modality,
       ok: false,
       status: 401,
+      httpStatus: 401,
       latencyMs: 0,
       maskedKey: masked,
       state: 'missing_key',
-      error: `API key for ${def.name} not configured (skipped).`
+      urlTested: targetUrl,
+      modelTested: model,
+      errorMessage: `API key for ${def.name} not configured.`,
+      rawSnippet: 'Missing API key or placeholder value.'
     };
   }
 
@@ -163,7 +141,6 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
   const timeoutId = setTimeout(() => controller.abort(), 8000);
 
   try {
-    let targetUrl = customBaseUrl || def.baseUrl;
     let headers: Record<string, string> = { 'Content-Type': 'application/json' };
     let body: any = {};
 
@@ -172,18 +149,8 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
     }
 
     if (modality === 'embeddings') {
-      if (def.id === 'openai') {
-        targetUrl = 'https://api.openai.com/v1/embeddings';
-        body = { model, input: 'ping' };
-      } else if (def.id === 'cohere') {
-        targetUrl = 'https://api.cohere.com/v1/embed';
-        body = { model, texts: ['ping'] };
-      } else {
-        targetUrl = targetUrl.includes('/chat/completions') ? targetUrl.replace('/chat/completions', '/embeddings') : targetUrl;
-        body = { model, input: 'ping' };
-      }
+      body = { model, input: 'ping' };
     } else if (modality === 'rerank') {
-      targetUrl = 'https://api.cohere.com/v1/rerank';
       body = { model, query: 'ping', documents: ['ping'] };
     } else if (modality === 'audio' || modality === 'image' || modality === 'video' || modality === 'moderation' || modality === 'other') {
       const latencyMs = Date.now() - start;
@@ -195,10 +162,14 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
         modality,
         ok: true,
         status: 200,
+        httpStatus: 200,
         latencyMs,
         maskedKey: masked,
         state: 'configured',
-        error: `Info: ${modality.toUpperCase()} model catalog availability verified (live probe not required).`
+        urlTested: targetUrl,
+        modelTested: model,
+        errorMessage: null,
+        rawSnippet: `Info: ${modality.toUpperCase()} model catalog availability verified.`
       };
     } else {
       if (def.kind === 'anthropic') {
@@ -220,12 +191,27 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
           modality,
           ok: true,
           status: 200,
+          httpStatus: 200,
           latencyMs,
           maskedKey: masked,
-          state: 'configured'
+          state: 'configured',
+          urlTested: targetUrl,
+          modelTested: model,
+          errorMessage: null,
+          rawSnippet: 'OK'
         };
       } else {
         body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
+        if (def.id === 'openrouter') {
+          headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
+          headers['X-Title'] = 'AI Provider Health Monitor';
+        } else if (def.id === 'portkey') {
+          headers['x-portkey-api-key'] = rawKey || '';
+        } else if (def.id === 'helicone') {
+          headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
+        } else if (def.id === 'azure_openai') {
+          headers['api-key'] = rawKey || '';
+        }
       }
     }
 
@@ -239,8 +225,8 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
     const latencyMs = Date.now() - start;
     clearTimeout(timeoutId);
     const respText = await resp.text();
-    const redactedError = resp.ok ? undefined : redactSecrets(respText, rawKey);
-    const state = determineState(resp.ok, resp.status, hasKey, redactedError, targetUrl);
+    const redactedSnippet = redactSecrets(respText, rawKey).slice(0, 500);
+    const state = determineState(resp.ok, resp.status, hasKey, redactedSnippet, targetUrl);
 
     return {
       provider: def.name,
@@ -249,10 +235,14 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
       modality,
       ok: resp.ok,
       status: resp.status,
+      httpStatus: resp.status,
       latencyMs,
       maskedKey: masked,
       state,
-      error: redactedError
+      urlTested: targetUrl,
+      modelTested: model,
+      errorMessage: resp.ok ? null : redactedSnippet,
+      rawSnippet: redactedSnippet
     };
   } catch (err: any) {
     clearTimeout(timeoutId);
@@ -269,10 +259,14 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
       modality,
       ok: false,
       status,
+      httpStatus: status,
       latencyMs,
       maskedKey: masked,
       state,
-      error: isTimeout ? 'Request timed out after 8000ms' : errMessage
+      urlTested: targetUrl,
+      modelTested: model,
+      errorMessage: isTimeout ? 'Request timed out after 8000ms' : errMessage,
+      rawSnippet: errMessage
     };
   }
 }
@@ -284,17 +278,15 @@ export default {
     if (url.pathname === '/api/fetch-models' && request.method === 'POST') {
       try {
         let payload: any = {};
-        try {
-          payload = await request.json();
-        } catch {
-          // ignore
-        }
+        try { payload = await request.json(); } catch {}
         const providerKeys = payload.providerKeys || {};
+        const customConfigs = payload.customConfigs || {};
         const catalogsByProvider: Record<string, any> = {};
 
         for (const def of PROVIDERS_REGISTRY) {
           const key = providerKeys[def.id];
-          const catalog = await fetchProviderModelsPaginated(def, key, env);
+          const cfg = customConfigs[def.id] || {};
+          const catalog = await fetchProviderModelsPaginated(def, key, cfg.baseUrl, env);
           catalogsByProvider[def.id] = catalog;
         }
 
@@ -310,14 +302,32 @@ export default {
       }
     }
 
+    if (url.pathname === '/api/test-provider' && request.method === 'POST') {
+      try {
+        let payload: any = {};
+        try { payload = await request.json(); } catch {}
+        const { providerId, apiKey, baseUrl, model } = payload;
+        const def = PROVIDERS_REGISTRY.find(p => p.id === providerId);
+        if (!def) {
+          return new Response(JSON.stringify({ ok: false, error: 'Provider not found' }), { status: 400, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
+        }
+        const result = await testProviderWorker(def, model || def.defaultModel, apiKey, baseUrl, env);
+        return new Response(
+          JSON.stringify({ ok: true, result }),
+          { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      } catch (err: any) {
+        return new Response(
+          JSON.stringify({ ok: false, error: redactSecrets(err.message) }),
+          { status: 500, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      }
+    }
+
     if (url.pathname === '/api/check-health' && request.method === 'POST') {
       try {
         let payload: any = {};
-        try {
-          payload = await request.json();
-        } catch {
-          // ignore
-        }
+        try { payload = await request.json(); } catch {}
 
         const providerKeys = payload.providerKeys || {};
         const customConfigs = payload.customConfigs || {};

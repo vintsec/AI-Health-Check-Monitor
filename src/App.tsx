@@ -29,7 +29,11 @@ import {
   Sliders,
   Layers,
   Sparkles,
-  Cpu
+  Eye,
+  EyeOff,
+  RotateCcw,
+  Play,
+  CheckSquare
 } from 'lucide-react';
 import { PROVIDERS_REGISTRY, ProviderDefinition, ModelInfo, ModelModality, SKILL_PRESETS, resolveSkillModelSelection } from './providers.registry.ts';
 
@@ -40,10 +44,15 @@ interface ApiResult {
   modality?: string;
   ok: boolean;
   status: number;
+  httpStatus?: number;
   latencyMs: number;
   maskedKey?: string;
   state?: string;
   error?: string;
+  urlTested?: string;
+  modelTested?: string;
+  errorMessage?: string;
+  rawSnippet?: string;
 }
 
 interface DashboardPayload {
@@ -64,6 +73,7 @@ const INITIAL_DATA: DashboardPayload = {
     modality: 'chat',
     ok: p.id === 'openrouter' || p.id === 'gemini',
     status: (p.id === 'openrouter' || p.id === 'gemini') ? 200 : 401,
+    httpStatus: (p.id === 'openrouter' || p.id === 'gemini') ? 200 : 401,
     latencyMs: (p.id === 'openrouter' || p.id === 'gemini') ? 210 : 0,
     maskedKey: 'Not Configured',
     state: (p.id === 'openrouter' || p.id === 'gemini') ? 'configured' : 'missing_key',
@@ -87,8 +97,15 @@ export default function App() {
   const [customConfigs, setCustomConfigs] = useState<Record<string, { baseUrl?: string; model?: string }>>({});
   const [fetchedCatalogs, setFetchedCatalogs] = useState<Record<string, { models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }>>({});
   const [providerModels, setProviderModels] = useState<Record<string, string>>({}); // providerId -> selectedModelId
-  const [batchSelectedModels, setBatchSelectedModels] = useState<Record<string, string[]>>({}); // providerId -> selectedModelIds[]
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+
+  // Full-screen Configure Keys states
+  const [isConfigureKeysOpen, setIsConfigureKeysOpen] = useState(false);
+  const [configSearch, setConfigSearch] = useState('');
+  const [configFilter, setConfigFilter] = useState<'all' | 'configured' | 'failing'>('all');
+  const [showKeyMap, setShowKeyMap] = useState<Record<string, boolean>>({}); // providerId -> boolean
+  const [individualTestResults, setIndividualTestResults] = useState<Record<string, any>>({}); // providerId -> test result object
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
 
   // Skill Importer & Auto-Selector states
   const [isSkillImportOpen, setIsSkillImportOpen] = useState(false);
@@ -99,7 +116,6 @@ export default function App() {
   // Modal states
   const [rawModalItem, setRawModalItem] = useState<ApiResult | null>(null);
   const [isJsonModalOpen, setIsJsonModalOpen] = useState(false);
-  const [isConfigureKeysOpen, setIsConfigureKeysOpen] = useState(false);
   const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
   const [selectedProviderForPicker, setSelectedProviderForPicker] = useState<string>(PROVIDERS_REGISTRY[0].id);
   const [modelPickerModalityTab, setModelPickerModalityTab] = useState<string>('all');
@@ -153,12 +169,11 @@ export default function App() {
       if (abortControllerRef.current) abortControllerRef.current.abort();
       abortControllerRef.current = new AbortController();
 
-      setIsFetchingModels(true);
       try {
         const resp = await fetch('/api/fetch-models', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ providerKeys: currentKeys }),
+          body: JSON.stringify({ providerKeys: currentKeys, customConfigs }),
           signal: abortControllerRef.current.signal
         });
         const json = await resp.json();
@@ -170,8 +185,6 @@ export default function App() {
         if (err.name !== 'AbortError') {
           // ignore abort
         }
-      } finally {
-        setIsFetchingModels(false);
       }
     }, 600);
   };
@@ -182,7 +195,7 @@ export default function App() {
       const resp = await fetch('/api/fetch-models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ providerKeys })
+        body: JSON.stringify({ providerKeys, customConfigs })
       });
       const json = await resp.json();
       if (json.ok && json.catalogsByProvider) {
@@ -194,6 +207,39 @@ export default function App() {
       setLiveCheckNotice('Failed to fetch full model catalogs.');
     } finally {
       setIsFetchingModels(false);
+    }
+  };
+
+  // Test single provider
+  const handleTestSingleProvider = async (def: ProviderDefinition) => {
+    setTestingProviderId(def.id);
+    const apiKey = providerKeys[def.id] || '';
+    const cfg = customConfigs[def.id] || {};
+    const model = providerModels[def.id] || cfg.model || def.defaultModel;
+    const baseUrl = cfg.baseUrl || def.baseUrl;
+
+    try {
+      const resp = await fetch('/api/test-provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: def.id,
+          apiKey,
+          baseUrl,
+          model
+        })
+      });
+      const json = await resp.json();
+      if (json.ok && json.result) {
+        setIndividualTestResults(prev => ({ ...prev, [def.id]: json.result }));
+      }
+    } catch (err: any) {
+      setIndividualTestResults(prev => ({
+        ...prev,
+        [def.id]: { ok: false, httpStatus: 500, latencyMs: 0, errorMessage: err.message, urlTested: baseUrl }
+      }));
+    } finally {
+      setTestingProviderId(null);
     }
   };
 
@@ -308,7 +354,7 @@ export default function App() {
       );
     }
 
-    const rawErr = item.error ?? '';
+    const rawErr = item.error ?? item.errorMessage ?? '';
     let displayMessage = rawErr || 'Empty error body';
 
     return (
@@ -415,7 +461,6 @@ export default function App() {
 
   const currentSelectedProviderDef = PROVIDERS_REGISTRY.find(p => p.id === selectedProviderForPicker) || PROVIDERS_REGISTRY[0];
   const catalogForSelectedProvider = fetchedCatalogs[selectedProviderForPicker] || { models: currentSelectedProviderDef.knownModels, totalCount: currentSelectedProviderDef.knownModels.length, truncated: false, modalitiesCounts: {} };
-  
   const availableModelsForSelectedProvider = catalogForSelectedProvider.models || [];
 
   const modalityCountsForSelected = useMemo(() => {
@@ -833,7 +878,360 @@ console.log("CLI Ready");
         </div>
       </main>
 
-      {/* Model Catalog Picker & Modality Tagging Modal */}
+      {/* FULL-SCREEN CONFIGURE KEYS & OVERRIDES VIEW */}
+      {isConfigureKeysOpen && (
+        <div className="fixed inset-0 z-50 bg-zinc-950 flex flex-col w-screen h-[100dvh] overflow-hidden animate-fadeIn">
+          {/* Header */}
+          <div className="px-4 sm:px-8 py-4 border-b border-zinc-800 bg-zinc-900 flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-3">
+              <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
+                <Sliders className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="font-bold text-base sm:text-lg text-zinc-100">Configure Provider Keys & Overrides</h2>
+                <p className="text-xs text-zinc-400 font-mono">
+                  {Object.values(providerKeys).filter(Boolean).length} configured • {stats.working} working • {stats.failing} failing
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => setIsConfigureKeysOpen(false)}
+              className="text-zinc-400 hover:text-zinc-100 p-2 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+            >
+              <X className="w-6 h-6" />
+            </button>
+          </div>
+
+          {/* Toolbar row */}
+          <div className="bg-zinc-900/60 px-4 sm:px-8 py-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex bg-zinc-950 p-1 rounded-lg border border-zinc-800">
+                {(['all', 'configured', 'failing'] as const).map(tab => (
+                  <button
+                    key={tab}
+                    onClick={() => setConfigFilter(tab)}
+                    className={`px-3 py-1 rounded-md capitalize transition-colors cursor-pointer ${
+                      configFilter === tab ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                onClick={handleFetchAllCatalogs}
+                disabled={isFetchingModels}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isFetchingModels ? 'animate-spin' : ''}`} />
+                <span>Fetch All Models</span>
+              </button>
+
+              <button
+                onClick={handleRunLiveCheck}
+                disabled={isTesting}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Test All Configured</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap w-full md:w-auto">
+              <div className="relative flex-1 md:w-64">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
+                <input
+                  type="text"
+                  placeholder="Search provider..."
+                  value={configSearch}
+                  onChange={(e) => setConfigSearch(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg pl-9 pr-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <button
+                onClick={() => {
+                  const bundle = JSON.stringify({ providerKeys, customConfigs, providerModels }, null, 2);
+                  copyToClipboard(bundle, 'raw');
+                  alert('Exported configuration JSON to clipboard!');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors cursor-pointer"
+              >
+                Export JSON
+              </button>
+              <button
+                onClick={() => {
+                  const val = prompt('Paste configuration JSON backup:');
+                  if (val) {
+                    try {
+                      const parsed = JSON.parse(val);
+                      if (parsed.providerKeys) setProviderKeys(parsed.providerKeys);
+                      if (parsed.customConfigs) setCustomConfigs(parsed.customConfigs);
+                      if (parsed.providerModels) setProviderModels(parsed.providerModels);
+                      saveToStorage(parsed.providerKeys || providerKeys, parsed.customConfigs || customConfigs, parsed.providerModels || providerModels);
+                      alert('Configuration imported successfully!');
+                    } catch {
+                      alert('Invalid JSON');
+                    }
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors cursor-pointer"
+              >
+                Import JSON
+              </button>
+            </div>
+          </div>
+
+          {/* Provider Cards List - Scrollable */}
+          <div className="p-4 sm:p-8 overflow-y-auto space-y-4 flex-1">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {PROVIDERS_REGISTRY
+                .filter(p => {
+                  if (configSearch.trim() && !p.name.toLowerCase().includes(configSearch.toLowerCase())) return false;
+                  const hasKey = Boolean(providerKeys[p.id]?.trim());
+                  const res = data.results?.find(r => r.provider.toLowerCase() === p.name.toLowerCase());
+                  const isWorking = res?.ok;
+                  if (configFilter === 'configured' && !hasKey) return false;
+                  if (configFilter === 'failing' && (!hasKey || isWorking)) return false;
+                  return true;
+                })
+                .map((p) => {
+                  const currentKey = providerKeys[p.id] || '';
+                  const cfg = customConfigs[p.id] || {};
+                  const activeModel = providerModels[p.id] || cfg.model || p.defaultModel;
+                  const activeBaseUrl = cfg.baseUrl || p.baseUrl;
+                  const isKeyShown = showKeyMap[p.id] || false;
+                  const hasKey = Boolean(currentKey.trim());
+                  const res = data.results?.find(r => r.provider.toLowerCase() === p.name.toLowerCase());
+                  const testRes = individualTestResults[p.id];
+                  const displayRes = testRes || res;
+
+                  let statusDot = 'bg-zinc-500';
+                  let statusText = 'Untested';
+                  if (!hasKey) {
+                    statusDot = 'bg-amber-500';
+                    statusText = 'No Key';
+                  } else if (displayRes) {
+                    if (displayRes.ok) {
+                      statusDot = 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.5)]';
+                      statusText = 'Working';
+                    } else {
+                      statusDot = 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.5)]';
+                      statusText = 'Failing';
+                    }
+                  }
+
+                  const catalogModels = (fetchedCatalogs[p.id]?.models || p.knownModels || []);
+
+                  return (
+                    <div key={p.id} className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 sm:p-5 space-y-4 shadow-md">
+                      {/* Header Row */}
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusDot}`} />
+                          <span className="font-bold text-sm text-zinc-100 truncate">{p.name}</span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700">
+                            {p.envKeyName}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-mono text-zinc-500 uppercase px-2 py-0.5 rounded bg-zinc-950 border border-zinc-800">
+                            {p.family}
+                          </span>
+                          <span className="text-[10px] font-mono font-semibold text-zinc-300">
+                            {statusText}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* API Key Row */}
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-zinc-400 block font-medium">API Key ({p.envKeyName})</label>
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={isKeyShown ? 'text' : 'password'}
+                              placeholder={`Enter ${p.envKeyName}...`}
+                              value={currentKey}
+                              onChange={(e) => {
+                                const updated = { ...providerKeys, [p.id]: e.target.value };
+                                setProviderKeys(updated);
+                                saveToStorage(updated, customConfigs, providerModels);
+                                triggerAutoCatalogFetch(updated);
+                              }}
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500 pr-9"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowKeyMap({ ...showKeyMap, [p.id]: !isKeyShown })}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                            >
+                              {isKeyShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                          <button
+                            onClick={() => {
+                              const updated = { ...providerKeys, [p.id]: '' };
+                              setProviderKeys(updated);
+                              saveToStorage(updated, customConfigs, providerModels);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs transition-colors cursor-pointer shrink-0"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Base URL Row */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] text-zinc-400 block font-medium">Base URL endpoint</label>
+                          <button
+                            onClick={() => {
+                              const updated = { ...customConfigs, [p.id]: { ...cfg, baseUrl: p.baseUrl } };
+                              setCustomConfigs(updated);
+                              saveToStorage(providerKeys, updated, providerModels);
+                            }}
+                            className="text-[10px] text-indigo-400 hover:underline cursor-pointer flex items-center gap-1"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" /> Reset Default
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={activeBaseUrl}
+                          onChange={(e) => {
+                            const updated = { ...customConfigs, [p.id]: { ...cfg, baseUrl: e.target.value } };
+                            setCustomConfigs(updated);
+                            saveToStorage(providerKeys, updated, providerModels);
+                          }}
+                          className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+
+                      {/* Model Input & Picker Row */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] text-zinc-400 block font-medium">Active Model ID</label>
+                          <button
+                            onClick={async () => {
+                              setIsFetchingModels(true);
+                              try {
+                                const resp = await fetch('/api/fetch-models', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ providerKeys, customConfigs })
+                                });
+                                const json = await resp.json();
+                                if (json.ok && json.catalogsByProvider) {
+                                  setFetchedCatalogs(json.catalogsByProvider);
+                                  localStorage.setItem(STORAGE_MODELS_KEY, JSON.stringify(json.catalogsByProvider));
+                                }
+                              } finally {
+                                setIsFetchingModels(false);
+                              }
+                            }}
+                            className="text-[10px] text-indigo-400 hover:underline cursor-pointer font-mono"
+                          >
+                            Fetch Models
+                          </button>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={activeModel}
+                            onChange={(e) => {
+                              const updated = { ...providerModels, [p.id]: e.target.value };
+                              setProviderModels(updated);
+                              saveToStorage(providerKeys, customConfigs, updated);
+                            }}
+                            className="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                          <select
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                const updated = { ...providerModels, [p.id]: e.target.value };
+                                setProviderModels(updated);
+                                saveToStorage(providerKeys, customConfigs, updated);
+                              }
+                            }}
+                            value={activeModel}
+                            className="bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 font-mono focus:outline-none focus:border-indigo-500 max-w-[140px] cursor-pointer"
+                          >
+                            <option value="">Select Catalog...</option>
+                            {catalogModels.map((m: ModelInfo) => (
+                              <option key={m.id} value={m.id}>{m.id} ({m.modality})</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* Test Now Button & Inline Diagnostic Box */}
+                      <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <button
+                            onClick={() => handleTestSingleProvider(p)}
+                            disabled={testingProviderId === p.id}
+                            className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            <Play className={`w-3 h-3 text-indigo-400 ${testingProviderId === p.id ? 'animate-spin' : ''}`} />
+                            <span>{testingProviderId === p.id ? 'Testing...' : 'Test Now'}</span>
+                          </button>
+                          {displayRes && (
+                            <div className="flex items-center gap-2 font-mono text-[11px]">
+                              <span className={displayRes.ok ? 'text-emerald-400' : 'text-rose-400'}>
+                                Status: {displayRes.httpStatus || displayRes.status}
+                              </span>
+                              <span className="text-zinc-500">•</span>
+                              <span className="text-zinc-400">{displayRes.latencyMs}ms</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {displayRes && (
+                          <div className="bg-zinc-950 border border-zinc-800/80 rounded-lg p-3 space-y-1.5 font-mono text-[11px]">
+                            <div className="text-zinc-400 truncate">
+                              <span className="text-zinc-500">URL:</span> {displayRes.urlTested || activeBaseUrl}
+                            </div>
+                            <div className="text-zinc-400 truncate">
+                              <span className="text-zinc-500">Model:</span> {displayRes.modelTested || activeModel}
+                            </div>
+                            {displayRes.errorMessage && (
+                              <div className="text-rose-300 bg-rose-950/40 p-2 rounded border border-rose-900/50 whitespace-pre-wrap break-all">
+                                <span className="font-semibold text-rose-400">Error:</span> {displayRes.errorMessage}
+                              </div>
+                            )}
+                            {displayRes.ok && (
+                              <div className="text-emerald-400">
+                                <span>Success — Response OK</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* Sticky Footer */}
+          <div className="px-4 sm:px-8 py-4 border-t border-zinc-800 bg-zinc-900 flex justify-between items-center shrink-0">
+            <span className="text-xs text-zinc-400 font-mono">
+              {Object.values(providerKeys).filter(Boolean).length} keys active in browser storage
+            </span>
+            <button
+              onClick={() => setIsConfigureKeysOpen(false)}
+              className="px-6 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-sm"
+            >
+              Save & Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Model Catalog Picker Modal */}
       {isModelPickerOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
           <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-4xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
@@ -889,7 +1287,7 @@ console.log("CLI Ready");
               </div>
             </div>
 
-            {/* Categorized filter pills with live counts */}
+            {/* Categorized filter pills */}
             <div className="px-5 py-2.5 bg-zinc-950/40 border-b border-zinc-800/60 flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs scrollbar-none whitespace-nowrap">
               <span className="text-zinc-500 mr-1 font-mono">Category:</span>
               {[
@@ -926,8 +1324,6 @@ console.log("CLI Ready");
                 ) : (
                   filteredModelsInPicker.map((m, idx) => {
                     const isSelected = providerModels[selectedProviderForPicker] === m.id;
-                    const isBatchSelected = (batchSelectedModels[selectedProviderForPicker] || []).includes(m.id);
-
                     return (
                       <div
                         key={idx}
@@ -945,19 +1341,6 @@ console.log("CLI Ready");
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            onClick={() => {
-                              const current = batchSelectedModels[selectedProviderForPicker] || [];
-                              const next = current.includes(m.id) ? current.filter(x => x !== m.id) : [...current, m.id];
-                              setBatchSelectedModels({ ...batchSelectedModels, [selectedProviderForPicker]: next });
-                            }}
-                            className={`px-2 py-1 rounded text-[11px] border transition-colors cursor-pointer ${
-                              isBatchSelected ? 'bg-indigo-600 text-white border-indigo-500' : 'bg-zinc-800 text-zinc-400 border-zinc-700'
-                            }`}
-                          >
-                            {isBatchSelected ? 'Batch Selected' : 'Add to Batch'}
-                          </button>
-
                           <button
                             onClick={() => {
                               const updated = { ...providerModels, [selectedProviderForPicker]: m.id };
@@ -1136,87 +1519,6 @@ console.log("CLI Ready");
         </div>
       )}
 
-      {/* Configure Keys Modal / Drawer */}
-      {isConfigureKeysOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-4xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950 shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
-                  <Sliders className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm sm:text-base text-zinc-100">Configure Provider Keys & Overrides</h3>
-                  <p className="text-[11px] sm:text-xs text-zinc-400">Typing a key triggers debounced auto-catalog fetch.</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsConfigureKeysOpen(false)}
-                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4 flex-1">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {PROVIDERS_REGISTRY.map((p) => {
-                  const currentKey = providerKeys[p.id] || '';
-                  const catalogInfo = fetchedCatalogs[p.id];
-                  return (
-                    <div key={p.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <span className="font-bold text-sm text-zinc-100">{p.name}</span>
-                          <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
-                            {p.envKeyName}
-                          </span>
-                        </div>
-                        {catalogInfo ? (
-                          <span className="text-[10px] font-mono text-emerald-400">{catalogInfo.totalCount} models loaded</span>
-                        ) : (
-                          <span className="text-[10px] font-mono text-zinc-500">{p.family}</span>
-                        )}
-                      </div>
-
-                      <div className="space-y-2">
-                        <div>
-                          <label className="text-[11px] text-zinc-400 block mb-1">API Key</label>
-                          <input
-                            type="password"
-                            placeholder={`Enter ${p.envKeyName}...`}
-                            value={currentKey}
-                            onChange={(e) => {
-                              const updated = { ...providerKeys, [p.id]: e.target.value };
-                              setProviderKeys(updated);
-                              saveToStorage(updated, customConfigs, providerModels);
-                              triggerAutoCatalogFetch(updated);
-                            }}
-                            className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-between items-center shrink-0">
-              <span className="text-xs text-zinc-400 font-mono">
-                {Object.values(providerKeys).filter(Boolean).length} keys configured
-              </span>
-              <button
-                onClick={() => setIsConfigureKeysOpen(false)}
-                className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-sm"
-              >
-                Save & Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Skill Export Modal */}
       {isSkillExportOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
@@ -1276,7 +1578,7 @@ console.log("CLI Ready");
             <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end">
               <button
                 onClick={() => setIsSkillExportOpen(false)}
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-500 text-white text-xs font-medium transition-colors cursor-pointer"
               >
                 Close Export
               </button>
