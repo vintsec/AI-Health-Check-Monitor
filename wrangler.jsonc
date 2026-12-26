@@ -2,8 +2,10 @@
   "$schema": "https://json.schemastore.org/wrangler.json",
   "name": "ai-health-check-monitor",
   "compatibility_date": "2026-12-04",
+  "main": "worker/index.ts",
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "binding": "ASSETS"
   },
   "compatibility_flags": ["nodejs_compat"]
 }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Activity, 
   CheckCircle2, 
@@ -26,7 +26,7 @@ import {
   Globe,
   Download,
   FileText,
-  ShieldCheck
+  Sliders
 } from 'lucide-react';
 import { PROVIDERS_REGISTRY, ProviderDefinition } from './providers.registry.ts';
 
@@ -52,7 +52,7 @@ interface DashboardPayload {
 const INITIAL_DATA: DashboardPayload = {
   "ok": true,
   "timestamp": "2026-12-04T11:03:37.261Z",
-  "skipped": 5,
+  "skipped": 35,
   "results": PROVIDERS_REGISTRY.map(p => ({
     provider: p.name,
     model: p.defaultModel,
@@ -60,11 +60,14 @@ const INITIAL_DATA: DashboardPayload = {
     ok: p.id === 'openrouter' || p.id === 'gemini',
     status: (p.id === 'openrouter' || p.id === 'gemini') ? 200 : 401,
     latencyMs: (p.id === 'openrouter' || p.id === 'gemini') ? 210 : 0,
-    maskedKey: '****...',
+    maskedKey: 'Not Configured',
     state: (p.id === 'openrouter' || p.id === 'gemini') ? 'configured' : 'missing_key',
-    error: (p.id === 'openrouter' || p.id === 'gemini') ? undefined : `${p.envKeyName} is missing or unconfigured.`
+    error: (p.id === 'openrouter' || p.id === 'gemini') ? undefined : 'API key not configured (skipped).'
   }))
 };
+
+const STORAGE_KEYS_KEY = 'ai_monitor_provider_keys';
+const STORAGE_CONFIGS_KEY = 'ai_monitor_custom_configs';
 
 export default function App() {
   const [data, setData] = useState<DashboardPayload>(INITIAL_DATA);
@@ -72,17 +75,45 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'working' | 'failing' | 'configured' | 'skipped' | 'missing_key' | 'quota_429' | 'auth_401_403' | 'outage_5xx' | 'network_error'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'latency-asc' | 'latency-desc' | 'name' | 'status'>('default');
   
+  // LocalStorage state for Keys & Configs
+  const [providerKeys, setProviderKeys] = useState<Record<string, string>>({});
+  const [customConfigs, setCustomConfigs] = useState<Record<string, { baseUrl?: string; model?: string }>>({});
+
   // Modal states
   const [rawModalItem, setRawModalItem] = useState<ApiResult | null>(null);
   const [isJsonModalOpen, setIsJsonModalOpen] = useState(false);
+  const [isConfigureKeysOpen, setIsConfigureKeysOpen] = useState(false);
   const [isKeysInfoOpen, setIsKeysInfoOpen] = useState(false);
   const [isSkillExportOpen, setIsSkillExportOpen] = useState(false);
   const [jsonInputText, setJsonInputText] = useState('');
   const [jsonError, setJsonError] = useState<string | null>(null);
+  const [keysImportExportText, setKeysImportExportText] = useState('');
+  const [keysImportError, setKeysImportError] = useState<string | null>(null);
   const [copiedRaw, setCopiedRaw] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [liveCheckNotice, setLiveCheckNotice] = useState<string | null>(null);
+
+  // Load from localStorage on mount
+  useEffect(() => {
+    try {
+      const savedKeys = localStorage.getItem(STORAGE_KEYS_KEY);
+      if (savedKeys) setProviderKeys(JSON.parse(savedKeys));
+      const savedConfigs = localStorage.getItem(STORAGE_CONFIGS_KEY);
+      if (savedConfigs) setCustomConfigs(JSON.parse(savedConfigs));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const saveKeysToStorage = (keys: Record<string, string>, configs: Record<string, { baseUrl?: string; model?: string }>) => {
+    try {
+      localStorage.setItem(STORAGE_KEYS_KEY, JSON.stringify(keys));
+      localStorage.setItem(STORAGE_CONFIGS_KEY, JSON.stringify(configs));
+    } catch {
+      // ignore
+    }
+  };
 
   // Format timestamp
   const formattedTimestamp = useMemo(() => {
@@ -172,9 +203,11 @@ export default function App() {
       color = 'bg-red-950/80 text-red-300 border-red-800/60';
     }
 
+    const displayLabel = label === 'missing_key' ? 'Skipped (no key configured)' : label;
+
     return (
       <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-medium border ${color}`}>
-        {label}
+        {displayLabel}
       </span>
     );
   };
@@ -261,24 +294,28 @@ export default function App() {
     }
   };
 
-  // Run live backend check
+  // Run live backend check passing keys from localStorage
   const handleRunLiveCheck = async () => {
     setIsTesting(true);
     setLiveCheckNotice(null);
     try {
       const response = await fetch('/api/check-health', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerKeys,
+          customConfigs
+        })
       });
       const json = await response.json();
       if (json.ok && json.results) {
         setData(json);
-        setLiveCheckNotice(`Live check completed successfully across ${json.results.length} providers.`);
+        setLiveCheckNotice(`Live check completed successfully across ${json.results.length} providers at ${new Date().toLocaleTimeString()}.`);
       } else {
         throw new Error(json.error || 'Failed to execute live check');
       }
     } catch (err: any) {
-      setLiveCheckNotice('Live check failed or backend route unavailable. Showing current state.');
+      setLiveCheckNotice('Live check failed or worker route unavailable. Showing current state.');
     } finally {
       setIsTesting(false);
     }
@@ -380,6 +417,15 @@ run();
 
           <div className="flex items-center gap-2.5 flex-wrap justify-end">
             <button
+              onClick={() => setIsConfigureKeysOpen(true)}
+              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-sm transition-all flex items-center gap-1.5 cursor-pointer shadow-indigo-600/20"
+              title="Configure API keys directly in UI"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Configure Keys</span>
+            </button>
+
+            <button
               onClick={() => setIsSkillExportOpen(true)}
               className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center gap-1.5 cursor-pointer"
               title="Export SKILL.md + check.mjs bundle"
@@ -389,22 +435,13 @@ run();
             </button>
 
             <button
-              onClick={() => setIsKeysInfoOpen(true)}
-              className="px-3 py-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center gap-1.5 cursor-pointer"
-              title="View guide on mapping provider keys"
-            >
-              <Key className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Keys Setup</span>
-            </button>
-
-            <button
               onClick={handleRunLiveCheck}
               disabled={isTesting}
               className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium shadow-sm transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              title="Ping live endpoints using server-side provider keys"
+              title="Ping live endpoints using localStorage keys"
             >
               <Globe className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin' : ''}`} />
-              <span>{isTesting ? 'Pinging 37 APIs...' : 'Run Live API Check'}</span>
+              <span>{isTesting ? 'Pinging APIs...' : 'Run Live API Check'}</span>
             </button>
 
             <button
@@ -413,7 +450,7 @@ run();
                 setJsonError(null);
                 setIsJsonModalOpen(true);
               }}
-              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+              className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>Load JSON</span>
@@ -449,7 +486,7 @@ run();
               <span className="text-xs text-zinc-500 font-mono">endpoints</span>
             </div>
             <div className="mt-2 text-xs text-zinc-400">
-              {data.skipped ?? 0} endpoints skipped / unconfigured
+              {data.skipped ?? 0} endpoints skipped (no key)
             </div>
           </div>
 
@@ -544,7 +581,7 @@ run();
                   statusFilter === 'missing_key' ? 'bg-amber-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                Missing Key
+                Skipped (no key)
               </button>
               <button
                 onClick={() => setStatusFilter('quota_429')}
@@ -703,6 +740,176 @@ run();
         </div>
       </main>
 
+      {/* Configure Keys Modal / Drawer */}
+      {isConfigureKeysOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
+                  <Sliders className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-zinc-100">Configure Provider API Keys & Overrides</h3>
+                  <p className="text-xs text-zinc-400">Keys are saved securely in browser <code className="text-indigo-300">localStorage</code> only and never hardcoded.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsConfigureKeysOpen(false)}
+                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Sub-toolbar for Bulk JSON Import/Export */}
+            <div className="bg-zinc-950/60 px-6 py-3 border-b border-zinc-800/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <button
+                  onClick={() => {
+                    const bundle = JSON.stringify({ providerKeys, customConfigs }, null, 2);
+                    setKeysImportExportText(bundle);
+                  }}
+                  className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors cursor-pointer"
+                >
+                  Export JSON Backup
+                </button>
+                <button
+                  onClick={() => {
+                    try {
+                      setKeysImportError(null);
+                      const parsed = JSON.parse(keysImportExportText);
+                      if (parsed.providerKeys) setProviderKeys(parsed.providerKeys);
+                      if (parsed.customConfigs) setCustomConfigs(parsed.customConfigs);
+                      saveKeysToStorage(parsed.providerKeys || providerKeys, parsed.customConfigs || customConfigs);
+                      alert('Keys imported successfully!');
+                    } catch (e: any) {
+                      setKeysImportError('Invalid JSON format for import');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer"
+                >
+                  Import JSON
+                </button>
+                <button
+                  onClick={() => {
+                    if (confirm('Clear all stored keys and custom configs?')) {
+                      setProviderKeys({});
+                      setCustomConfigs({});
+                      localStorage.removeItem(STORAGE_KEYS_KEY);
+                      localStorage.removeItem(STORAGE_CONFIGS_KEY);
+                      setKeysImportExportText('');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-rose-950/80 hover:bg-rose-900 text-rose-300 border border-rose-800 transition-colors cursor-pointer"
+                >
+                  Clear All
+                </button>
+              </div>
+
+              <div className="w-full sm:w-auto flex-1 max-w-md">
+                <input
+                  type="text"
+                  placeholder="Paste JSON to import or view export..."
+                  value={keysImportExportText}
+                  onChange={(e) => setKeysImportExportText(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            {keysImportError && (
+              <div className="mx-6 mt-3 p-3 bg-rose-950/80 border border-rose-800 text-rose-300 rounded-lg text-xs">
+                {keysImportError}
+              </div>
+            )}
+
+            {/* List of 37 Providers */}
+            <div className="p-6 overflow-y-auto space-y-4 flex-1">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {PROVIDERS_REGISTRY.map((p) => {
+                  const currentKey = providerKeys[p.id] || '';
+                  const cfg = customConfigs[p.id] || {};
+                  return (
+                    <div key={p.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="font-bold text-sm text-zinc-100">{p.name}</span>
+                          <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
+                            {p.envKeyName}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-zinc-500">{p.family}</span>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div>
+                          <label className="text-[11px] text-zinc-400 block mb-1">API Key</label>
+                          <input
+                            type="password"
+                            placeholder={`Enter ${p.envKeyName}...`}
+                            value={currentKey}
+                            onChange={(e) => {
+                              const updated = { ...providerKeys, [p.id]: e.target.value };
+                              setProviderKeys(updated);
+                              saveKeysToStorage(updated, customConfigs);
+                            }}
+                            className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] text-zinc-500 block mb-0.5">Custom Model</label>
+                            <input
+                              type="text"
+                              placeholder={p.defaultModel}
+                              value={cfg.model || ''}
+                              onChange={(e) => {
+                                const updatedCfg = { ...customConfigs, [p.id]: { ...cfg, model: e.target.value } };
+                                setCustomConfigs(updatedCfg);
+                                saveKeysToStorage(providerKeys, updatedCfg);
+                              }}
+                              className="w-full bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1 text-xs text-zinc-300 font-mono focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-zinc-500 block mb-0.5">Custom Base URL</label>
+                            <input
+                              type="text"
+                              placeholder={p.baseUrl}
+                              value={cfg.baseUrl || ''}
+                              onChange={(e) => {
+                                const updatedCfg = { ...customConfigs, [p.id]: { ...cfg, baseUrl: e.target.value } };
+                                setCustomConfigs(updatedCfg);
+                                saveKeysToStorage(providerKeys, updatedCfg);
+                              }}
+                              className="w-full bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1 text-xs text-zinc-300 font-mono focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-between items-center">
+              <span className="text-xs text-zinc-400 font-mono">
+                {Object.values(providerKeys).filter(Boolean).length} keys configured in browser storage
+              </span>
+              <button
+                onClick={() => setIsConfigureKeysOpen(false)}
+                className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-sm"
+              >
+                Save & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Skill Export Modal */}
       {isSkillExportOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
@@ -765,52 +972,6 @@ run();
                 className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
               >
                 Close Export
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Provider Keys Setup Guide Modal */}
-      {isKeysInfoOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
-              <div className="flex items-center gap-3">
-                <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400">
-                  <Key className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-base text-zinc-100">Configuring 37 AI Provider Keys</h3>
-                  <p className="text-xs text-zinc-400">Set environment secrets via Wrangler or local .env file.</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsKeysInfoOpen(false)}
-                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-4 text-xs text-zinc-300 leading-relaxed">
-              <p>
-                To test all 37 providers, configure the respective environment variables in your server or Cloudflare Worker secrets:
-              </p>
-              <pre className="bg-zinc-950 p-3 rounded-lg font-mono text-[11px] text-indigo-300 border border-zinc-800 overflow-x-auto">
-{`# Example Cloudflare secret command
-npx wrangler secret put GROQ_API_KEY
-npx wrangler secret put OPENROUTER_API_KEY
-npx wrangler secret put GEMINI_API_KEY`}
-              </pre>
-            </div>
-
-            <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end">
-              <button
-                onClick={() => setIsKeysInfoOpen(false)}
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
-              >
-                Got it
               </button>
             </div>
           </div>
