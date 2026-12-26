@@ -1,4 +1,4 @@
-import { PROVIDERS_REGISTRY, ProviderDefinition, detectModality, ModelInfo } from '../src/providers.registry.ts';
+import { PROVIDERS_REGISTRY, ProviderDefinition, detectModality, ModelInfo, ModelModality } from '../src/providers.registry.ts';
 import { GoogleGenAI } from '@google/genai';
 
 export interface Env {
@@ -40,71 +40,99 @@ function determineState(ok: boolean, status: number, hasKey: boolean, errorText?
   return 'network_error';
 }
 
-async function fetchProviderModels(def: ProviderDefinition, apiKey?: string, env?: Env): Promise<ModelInfo[]> {
+async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: string, env?: Env): Promise<{ models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }> {
   const envKey = env ? env[def.envKeyName] : undefined;
   const rawKey = (apiKey && apiKey.trim()) || envKey;
   const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
 
-  if (!hasKey || !def.modelsEndpoint || def.modelsEndpoint.includes('YOUR_')) {
-    return def.knownModels || [];
+  const seenIds = new Set<string>();
+  const allModels: ModelInfo[] = [];
+
+  // Add known models first
+  for (const km of (def.knownModels || [])) {
+    if (!seenIds.has(km.id)) {
+      seenIds.add(km.id);
+      allModels.push(km);
+    }
   }
 
+  if (!hasKey || !def.modelsEndpoint || def.modelsEndpoint.includes('YOUR_')) {
+    const counts: Record<string, number> = {};
+    allModels.forEach(m => { counts[m.modality] = (counts[m.modality] || 0) + 1; });
+    return { models: allModels, totalCount: allModels.length, truncated: false, modalitiesCounts: counts };
+  }
+
+  let cursor: string | null = null;
+  let pageCount = 0;
+  const maxPages = 5; // safely capped
+
   try {
-    let headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    if (rawKey) {
-      headers['Authorization'] = `Bearer ${rawKey}`;
-    }
+    let headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (rawKey) headers['Authorization'] = `Bearer ${rawKey}`;
     if (def.id === 'openrouter') {
       headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
       headers['X-Title'] = 'AI Provider Health Monitor';
     } else if (def.id === 'anthropic') {
       headers['x-api-key'] = rawKey || '';
       headers['anthropic-version'] = '2023-06-01';
-    } else if (def.id === 'portkey') {
-      headers['x-portkey-api-key'] = rawKey || '';
-    } else if (def.id === 'helicone') {
-      headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
-    const resp = await fetch(def.modelsEndpoint, {
-      method: 'GET',
-      headers,
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
+    while (pageCount < maxPages) {
+      pageCount++;
+      let url = def.modelsEndpoint;
+      if (cursor) {
+        const sep = url.includes('?') ? '&' : '?';
+        url = `${url}${sep}starting_after=${cursor}`;
+      }
 
-    if (resp.ok) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+      clearTimeout(timeoutId);
+
+      if (!resp.ok) break;
+
       const data: any = await resp.json();
       const list = data.data || data.models || data.results || (Array.isArray(data) ? data : []);
-      const fetched: ModelInfo[] = list.map((m: any) => {
-        const id = typeof m === 'string' ? m : (m.id || m.name || m.slug);
-        return {
-          id,
-          name: m.name || id,
-          modality: detectModality(id)
-        };
-      }).filter((m: ModelInfo) => Boolean(m.id));
+      if (!list || list.length === 0) break;
 
-      if (fetched.length > 0) {
-        // Merge with known models to ensure completeness
-        const existingIds = new Set(fetched.map(m => m.id));
-        for (const km of def.knownModels) {
-          if (!existingIds.has(km.id)) {
-            fetched.push(km);
-          }
+      let addedAny = false;
+      for (const m of list) {
+        const id = typeof m === 'string' ? m : (m.id || m.name || m.slug);
+        if (id && !seenIds.has(id)) {
+          seenIds.add(id);
+          allModels.push({
+            id,
+            name: m.name || id,
+            modality: detectModality(id)
+          });
+          addedAny = true;
         }
-        return fetched;
+      }
+
+      const nextCursor = data.next_page_token || data.has_more || data.after;
+      if (!nextCursor || !addedAny || list.length < 10) {
+        break;
+      }
+      if (typeof nextCursor === 'string') {
+        cursor = nextCursor;
+      } else {
+        break;
       }
     }
   } catch {
-    // Fall back to known models on failure
+    // Return accumulated models on pagination failure
   }
 
-  return def.knownModels || [];
+  const counts: Record<string, number> = {};
+  allModels.forEach(m => { counts[m.modality] = (counts[m.modality] || 0) + 1; });
+
+  return {
+    models: allModels,
+    totalCount: allModels.length,
+    truncated: pageCount >= maxPages,
+    modalitiesCounts: counts
+  };
 }
 
 async function testProviderWorker(def: ProviderDefinition, selectedModel: string, apiKey?: string, customBaseUrl?: string, env?: Env): Promise<any> {
@@ -115,7 +143,6 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
   const model = selectedModel || def.defaultModel;
   const modality = detectModality(model);
 
-  // If missing key or placeholder
   if (!hasKey || def.baseUrl.includes('YOUR_')) {
     return {
       provider: def.name,
@@ -144,7 +171,6 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
       headers['Authorization'] = `Bearer ${rawKey}`;
     }
 
-    // Modality-aware routing
     if (modality === 'embeddings') {
       if (def.id === 'openai') {
         targetUrl = 'https://api.openai.com/v1/embeddings';
@@ -152,19 +178,14 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
       } else if (def.id === 'cohere') {
         targetUrl = 'https://api.cohere.com/v1/embed';
         body = { model, texts: ['ping'] };
-      } else if (def.id === 'voyage') {
-        targetUrl = 'https://api.voyageai.com/v1/embeddings';
-        body = { model, input: ['ping'] };
       } else {
-        // generic embeddings endpoint fallback
         targetUrl = targetUrl.includes('/chat/completions') ? targetUrl.replace('/chat/completions', '/embeddings') : targetUrl;
         body = { model, input: 'ping' };
       }
     } else if (modality === 'rerank') {
       targetUrl = 'https://api.cohere.com/v1/rerank';
       body = { model, query: 'ping', documents: ['ping'] };
-    } else if (modality === 'audio' || modality === 'image' || modality === 'moderation' || modality === 'other') {
-      // Non-chat models: lightweight availability or GET model detail check
+    } else if (modality === 'audio' || modality === 'image' || modality === 'video' || modality === 'moderation' || modality === 'other') {
       const latencyMs = Date.now() - start;
       clearTimeout(timeoutId);
       return {
@@ -177,10 +198,9 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
         latencyMs,
         maskedKey: masked,
         state: 'configured',
-        error: `Info: ${modality.toUpperCase()} model catalog availability verified (live inference probe not required).`
+        error: `Info: ${modality.toUpperCase()} model catalog availability verified (live probe not required).`
       };
     } else {
-      // Chat modality
       if (def.kind === 'anthropic') {
         headers['x-api-key'] = rawKey || '';
         headers['anthropic-version'] = '2023-06-01';
@@ -206,16 +226,6 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
         };
       } else {
         body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
-        if (def.id === 'openrouter') {
-          headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
-          headers['X-Title'] = 'AI Provider Health Monitor';
-        } else if (def.id === 'portkey') {
-          headers['x-portkey-api-key'] = rawKey || '';
-        } else if (def.id === 'helicone') {
-          headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
-        } else if (def.id === 'azure_openai') {
-          headers['api-key'] = rawKey || '';
-        }
       }
     }
 
@@ -271,7 +281,6 @@ export default {
   async fetch(request: Request, env: Env, ctx: any): Promise<Response> {
     const url = new URL(request.url);
 
-    // Handle Fetch Models route
     if (url.pathname === '/api/fetch-models' && request.method === 'POST') {
       try {
         let payload: any = {};
@@ -281,16 +290,16 @@ export default {
           // ignore
         }
         const providerKeys = payload.providerKeys || {};
-        const modelsByProvider: Record<string, ModelInfo[]> = {};
+        const catalogsByProvider: Record<string, any> = {};
 
         for (const def of PROVIDERS_REGISTRY) {
           const key = providerKeys[def.id];
-          const models = await fetchProviderModels(def, key, env);
-          modelsByProvider[def.id] = models;
+          const catalog = await fetchProviderModelsPaginated(def, key, env);
+          catalogsByProvider[def.id] = catalog;
         }
 
         return new Response(
-          JSON.stringify({ ok: true, modelsByProvider }),
+          JSON.stringify({ ok: true, catalogsByProvider }),
           { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
         );
       } catch (err: any) {
@@ -301,7 +310,6 @@ export default {
       }
     }
 
-    // Handle API Health Check route
     if (url.pathname === '/api/check-health' && request.method === 'POST') {
       try {
         let payload: any = {};
@@ -313,7 +321,7 @@ export default {
 
         const providerKeys = payload.providerKeys || {};
         const customConfigs = payload.customConfigs || {};
-        const providerModels = payload.providerModels || {}; // Map of providerId -> selectedModel
+        const providerModels = payload.providerModels || {};
         const timestamp = new Date().toISOString();
         const results: any[] = [];
 
@@ -323,7 +331,7 @@ export default {
           const selectedModel = providerModels[def.id] || cfg.model || def.defaultModel;
           const result = await testProviderWorker(def, selectedModel, userKey, cfg.baseUrl, env);
           results.push(result);
-          await new Promise(r => setTimeout(r, 40)); // pacing delay
+          await new Promise(r => setTimeout(r, 40));
         }
 
         const skippedCount = results.filter(r => r.state === 'skipped' || r.state === 'missing_key').length;

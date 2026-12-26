@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   Activity, 
   CheckCircle2, 
@@ -28,9 +28,10 @@ import {
   FileText,
   Sliders,
   Layers,
-  Database
+  Sparkles,
+  Cpu
 } from 'lucide-react';
-import { PROVIDERS_REGISTRY, ProviderDefinition, ModelInfo, ModelModality } from './providers.registry.ts';
+import { PROVIDERS_REGISTRY, ProviderDefinition, ModelInfo, ModelModality, SKILL_PRESETS, resolveSkillModelSelection } from './providers.registry.ts';
 
 interface ApiResult {
   provider: string;
@@ -84,9 +85,16 @@ export default function App() {
   // LocalStorage states
   const [providerKeys, setProviderKeys] = useState<Record<string, string>>({});
   const [customConfigs, setCustomConfigs] = useState<Record<string, { baseUrl?: string; model?: string }>>({});
-  const [fetchedModels, setFetchedModels] = useState<Record<string, ModelInfo[]>>({});
+  const [fetchedCatalogs, setFetchedCatalogs] = useState<Record<string, { models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }>>({});
   const [providerModels, setProviderModels] = useState<Record<string, string>>({}); // providerId -> selectedModelId
+  const [batchSelectedModels, setBatchSelectedModels] = useState<Record<string, string[]>>({}); // providerId -> selectedModelIds[]
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+
+  // Skill Importer & Auto-Selector states
+  const [isSkillImportOpen, setIsSkillImportOpen] = useState(false);
+  const [skillImportText, setSkillImportText] = useState('');
+  const [selectedCliTarget, setSelectedCliTarget] = useState('Claude CLI');
+  const [skillAutoResult, setSkillAutoResult] = useState<any>(null);
 
   // Modal states
   const [rawModalItem, setRawModalItem] = useState<ApiResult | null>(null);
@@ -94,7 +102,7 @@ export default function App() {
   const [isConfigureKeysOpen, setIsConfigureKeysOpen] = useState(false);
   const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
   const [selectedProviderForPicker, setSelectedProviderForPicker] = useState<string>(PROVIDERS_REGISTRY[0].id);
-  const [modelPickerModalityTab, setModelPickerModalityTab] = useState<'all' | 'chat' | 'embeddings' | 'audio_image' | 'other'>('all');
+  const [modelPickerModalityTab, setModelPickerModalityTab] = useState<string>('all');
   const [modelPickerSearch, setModelPickerSearch] = useState('');
   const [customModelInput, setCustomModelInput] = useState('');
 
@@ -105,8 +113,12 @@ export default function App() {
   const [keysImportError, setKeysImportError] = useState<string | null>(null);
   const [copiedRaw, setCopiedRaw] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [liveCheckNotice, setLiveCheckNotice] = useState<string | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<any>(null);
 
   // Load from localStorage on mount
   useEffect(() => {
@@ -116,7 +128,7 @@ export default function App() {
       const savedConfigs = localStorage.getItem(STORAGE_CONFIGS_KEY);
       if (savedConfigs) setCustomConfigs(JSON.parse(savedConfigs));
       const savedModels = localStorage.getItem(STORAGE_MODELS_KEY);
-      if (savedModels) setFetchedModels(JSON.parse(savedModels));
+      if (savedModels) setFetchedCatalogs(JSON.parse(savedModels));
       const savedSelectedModels = localStorage.getItem(STORAGE_SELECTED_MODELS_KEY);
       if (savedSelectedModels) setProviderModels(JSON.parse(savedSelectedModels));
     } catch {
@@ -134,8 +146,37 @@ export default function App() {
     }
   };
 
-  // Fetch full model catalogs from API
-  const handleFetchAllModels = async () => {
+  // Debounced catalog fetch on key input
+  const triggerAutoCatalogFetch = (currentKeys: Record<string, string>) => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(async () => {
+      if (abortControllerRef.current) abortControllerRef.current.abort();
+      abortControllerRef.current = new AbortController();
+
+      setIsFetchingModels(true);
+      try {
+        const resp = await fetch('/api/fetch-models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerKeys: currentKeys }),
+          signal: abortControllerRef.current.signal
+        });
+        const json = await resp.json();
+        if (json.ok && json.catalogsByProvider) {
+          setFetchedCatalogs(json.catalogsByProvider);
+          localStorage.setItem(STORAGE_MODELS_KEY, JSON.stringify(json.catalogsByProvider));
+        }
+      } catch (err: any) {
+        if (err.name !== 'AbortError') {
+          // ignore abort
+        }
+      } finally {
+        setIsFetchingModels(false);
+      }
+    }, 600);
+  };
+
+  const handleFetchAllCatalogs = async () => {
     setIsFetchingModels(true);
     try {
       const resp = await fetch('/api/fetch-models', {
@@ -144,19 +185,18 @@ export default function App() {
         body: JSON.stringify({ providerKeys })
       });
       const json = await resp.json();
-      if (json.ok && json.modelsByProvider) {
-        setFetchedModels(json.modelsByProvider);
-        localStorage.setItem(STORAGE_MODELS_KEY, JSON.stringify(json.modelsByProvider));
-        setLiveCheckNotice('Successfully fetched full model catalogs across all providers.');
+      if (json.ok && json.catalogsByProvider) {
+        setFetchedCatalogs(json.catalogsByProvider);
+        localStorage.setItem(STORAGE_MODELS_KEY, JSON.stringify(json.catalogsByProvider));
+        setLiveCheckNotice('Successfully fetched full paginated model catalogs across all providers.');
       }
     } catch {
-      setLiveCheckNotice('Failed to fetch full model catalogs from backend.');
+      setLiveCheckNotice('Failed to fetch full model catalogs.');
     } finally {
       setIsFetchingModels(false);
     }
   };
 
-  // Format timestamp
   const formattedTimestamp = useMemo(() => {
     try {
       const d = new Date(data.timestamp);
@@ -170,7 +210,6 @@ export default function App() {
     }
   }, [data.timestamp]);
 
-  // Compute KPI stats
   const stats = useMemo(() => {
     const results = data.results || [];
     const total = results.length;
@@ -186,7 +225,6 @@ export default function App() {
     return { total, working, failing, fastest, average };
   }, [data]);
 
-  // Filtered & sorted results
   const filteredResults = useMemo(() => {
     let list = [...(data.results || [])];
 
@@ -220,16 +258,17 @@ export default function App() {
     return list;
   }, [data, searchQuery, statusFilter, sortBy]);
 
-  // Modality Badge helper
   const getModalityBadge = (modality?: string) => {
     let color = 'bg-zinc-800 text-zinc-300 border-zinc-700';
     const m = modality || 'other';
     if (m === 'chat') color = 'bg-indigo-950/80 text-indigo-300 border-indigo-800/60';
+    else if (m === 'coding') color = 'bg-blue-950/80 text-blue-300 border-blue-800/60';
     else if (m === 'embeddings') color = 'bg-teal-950/80 text-teal-300 border-teal-800/60';
     else if (m === 'audio') color = 'bg-cyan-950/80 text-cyan-300 border-cyan-800/60';
     else if (m === 'image') color = 'bg-pink-950/80 text-pink-300 border-pink-800/60';
+    else if (m === 'video') color = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
     else if (m === 'rerank') color = 'bg-amber-950/80 text-amber-300 border-amber-800/60';
-    else if (m === 'moderation') color = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
+    else if (m === 'moderation') color = 'bg-violet-950/80 text-violet-300 border-violet-800/60';
 
     return (
       <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono border uppercase ${color}`}>
@@ -238,26 +277,17 @@ export default function App() {
     );
   };
 
-  // State badge styling
   const getStateBadge = (state?: string, ok?: boolean) => {
     let label = state || (ok ? 'configured' : 'error');
     let color = 'bg-zinc-800 text-zinc-300 border-zinc-700';
 
-    if (label === 'configured') {
-      color = 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60';
-    } else if (label === 'missing_key') {
-      color = 'bg-amber-950/80 text-amber-300 border-amber-800/60';
-    } else if (label === 'quota_429') {
-      color = 'bg-orange-950/80 text-orange-300 border-orange-800/60';
-    } else if (label === 'auth_401_403') {
-      color = 'bg-rose-950/80 text-rose-300 border-rose-800/60';
-    } else if (label === 'outage_5xx') {
-      color = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
-    } else if (label === 'skipped') {
-      color = 'bg-blue-950/80 text-blue-300 border-blue-800/60';
-    } else if (label === 'network_error') {
-      color = 'bg-red-950/80 text-red-300 border-red-800/60';
-    }
+    if (label === 'configured') color = 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60';
+    else if (label === 'missing_key') color = 'bg-amber-950/80 text-amber-300 border-amber-800/60';
+    else if (label === 'quota_429') color = 'bg-orange-950/80 text-orange-300 border-orange-800/60';
+    else if (label === 'auth_401_403') color = 'bg-rose-950/80 text-rose-300 border-rose-800/60';
+    else if (label === 'outage_5xx') color = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
+    else if (label === 'skipped') color = 'bg-blue-950/80 text-blue-300 border-blue-800/60';
+    else if (label === 'network_error') color = 'bg-red-950/80 text-red-300 border-red-800/60';
 
     const displayLabel = label === 'missing_key' ? 'Skipped (no key configured)' : label;
 
@@ -305,21 +335,43 @@ export default function App() {
 
   const getStatusBadge = (status: number) => {
     let bg = 'bg-zinc-800 text-zinc-300 border-zinc-700';
-    if (status >= 200 && status < 300) {
-      bg = 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60';
-    } else if (status === 402 || status === 429) {
-      bg = 'bg-amber-950/80 text-amber-300 border-amber-800/60';
-    } else if (status >= 400 && status < 500) {
-      bg = 'bg-rose-950/80 text-rose-300 border-rose-800/60';
-    } else if (status >= 500) {
-      bg = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
-    }
+    if (status >= 200 && status < 300) bg = 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60';
+    else if (status === 402 || status === 429) bg = 'bg-amber-950/80 text-amber-300 border-amber-800/60';
+    else if (status >= 400 && status < 500) bg = 'bg-rose-950/80 text-rose-300 border-rose-800/60';
+    else if (status >= 500) bg = 'bg-purple-950/80 text-purple-300 border-purple-800/60';
 
     return (
       <span className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-mono font-semibold border ${bg}`}>
         {status}
       </span>
     );
+  };
+
+  const handleRunLiveCheck = async () => {
+    setIsTesting(true);
+    setLiveCheckNotice(null);
+    try {
+      const response = await fetch('/api/check-health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerKeys,
+          customConfigs,
+          providerModels
+        })
+      });
+      const json = await response.json();
+      if (json.ok && json.results) {
+        setData(json);
+        setLiveCheckNotice(`Live check completed successfully across ${json.results.length} providers at ${new Date().toLocaleTimeString()}.`);
+      } else {
+        throw new Error(json.error || 'Failed to execute live check');
+      }
+    } catch {
+      setLiveCheckNotice('Live check failed or worker route unavailable. Showing current state.');
+    } finally {
+      setIsTesting(false);
+    }
   };
 
   const handleLoadJsonSubmit = (e: React.FormEvent) => {
@@ -347,83 +399,56 @@ export default function App() {
     }
   };
 
-  const handleRunLiveCheck = async () => {
-    setIsTesting(true);
-    setLiveCheckNotice(null);
-    try {
-      const response = await fetch('/api/check-health', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          providerKeys,
-          customConfigs,
-          providerModels
-        })
-      });
-      const json = await response.json();
-      if (json.ok && json.results) {
-        setData(json);
-        setLiveCheckNotice(`Live check completed successfully across ${json.results.length} providers at ${new Date().toLocaleTimeString()}.`);
-      } else {
-        throw new Error(json.error || 'Failed to execute live check');
-      }
-    } catch (err: any) {
-      setLiveCheckNotice('Live check failed or worker route unavailable. Showing current state.');
-    } finally {
-      setIsTesting(false);
-    }
-  };
-
-  const copyToClipboard = (text: string, isSkill = false) => {
+  const copyToClipboard = (text: string, type: 'raw' | 'skill' | 'snippet') => {
     navigator.clipboard.writeText(text);
-    if (isSkill) {
+    if (type === 'skill') {
       setCopiedSkill(true);
       setTimeout(() => setCopiedSkill(false), 2000);
+    } else if (type === 'snippet') {
+      setCopiedSnippet(true);
+      setTimeout(() => setCopiedSnippet(false), 2000);
     } else {
       setCopiedRaw(true);
       setTimeout(() => setCopiedRaw(false), 2000);
     }
   };
 
-  const generatedSkillBundle = useMemo(() => {
-    const skillMd = `---
-name: ai-provider-health-checker
-description: Standalone local-first CLI checker to audit health, status codes, and latencies across all 37 AI providers.
----
-
-# AI Provider Health Checker CLI
-
-This skill provides a zero-dependency script to verify multi-provider API keys and latencies.
-`;
-    const checkMjs = `import dotenv from 'dotenv';
-dotenv.config();
-console.log("AI Health Check CLI Ready");
-`;
-    return { skillMd, checkMjs };
-  }, []);
-
   const currentSelectedProviderDef = PROVIDERS_REGISTRY.find(p => p.id === selectedProviderForPicker) || PROVIDERS_REGISTRY[0];
-  const availableModelsForSelectedProvider = useMemo(() => {
-    const fetched = fetchedModels[selectedProviderForPicker] || [];
-    const known = currentSelectedProviderDef.knownModels || [];
-    const map = new Map();
-    [...fetched, ...known].forEach(m => map.set(m.id, m));
-    return Array.from(map.values());
-  }, [fetchedModels, selectedProviderForPicker, currentSelectedProviderDef]);
+  const catalogForSelectedProvider = fetchedCatalogs[selectedProviderForPicker] || { models: currentSelectedProviderDef.knownModels, totalCount: currentSelectedProviderDef.knownModels.length, truncated: false, modalitiesCounts: {} };
+  
+  const availableModelsForSelectedProvider = catalogForSelectedProvider.models || [];
+
+  const modalityCountsForSelected = useMemo(() => {
+    const counts: Record<string, number> = { all: availableModelsForSelectedProvider.length };
+    availableModelsForSelectedProvider.forEach(m => {
+      counts[m.modality] = (counts[m.modality] || 0) + 1;
+    });
+    return counts;
+  }, [availableModelsForSelectedProvider]);
 
   const filteredModelsInPicker = useMemo(() => {
     return availableModelsForSelectedProvider.filter(m => {
-      if (modelPickerModalityTab === 'chat' && m.modality !== 'chat') return false;
-      if (modelPickerModalityTab === 'embeddings' && m.modality !== 'embeddings') return false;
-      if (modelPickerModalityTab === 'audio_image' && m.modality !== 'audio' && m.modality !== 'image') return false;
-      if (modelPickerModalityTab === 'other' && m.modality !== 'other' && m.modality !== 'rerank' && m.modality !== 'moderation') return false;
-
+      if (modelPickerModalityTab !== 'all' && m.modality !== modelPickerModalityTab) return false;
       if (modelPickerSearch.trim()) {
         return m.id.toLowerCase().includes(modelPickerSearch.toLowerCase());
       }
       return true;
     });
   }, [availableModelsForSelectedProvider, modelPickerModalityTab, modelPickerSearch]);
+
+  const generatedSkillBundle = useMemo(() => {
+    const skillMd = `---
+name: ai-provider-health-checker
+description: Standalone local-first CLI checker to audit health across all 37 AI providers.
+---
+# AI Provider Health Checker CLI
+`;
+    const checkMjs = `import dotenv from 'dotenv';
+dotenv.config();
+console.log("CLI Ready");
+`;
+    return { skillMd, checkMjs };
+  }, []);
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 font-sans antialiased selection:bg-indigo-600 selection:text-white">
@@ -462,7 +487,15 @@ console.log("AI Health Check CLI Ready");
               className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Layers className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Model Picker</span>
+              <span>Catalog Picker</span>
+            </button>
+
+            <button
+              onClick={() => setIsSkillImportOpen(true)}
+              className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              <span>Import Skills</span>
             </button>
 
             <button
@@ -472,14 +505,6 @@ console.log("AI Health Check CLI Ready");
             >
               <Globe className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin' : ''}`} />
               <span>{isTesting ? 'Pinging...' : 'Run Live Check'}</span>
-            </button>
-
-            <button
-              onClick={() => setIsSkillExportOpen(true)}
-              className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Skill Export</span>
             </button>
           </div>
 
@@ -808,10 +833,10 @@ console.log("AI Health Check CLI Ready");
         </div>
       </main>
 
-      {/* Model Picker Modal */}
+      {/* Model Catalog Picker & Modality Tagging Modal */}
       {isModelPickerOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-3xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-4xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950 shrink-0">
               <div className="flex items-center gap-3">
                 <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
@@ -819,7 +844,7 @@ console.log("AI Health Check CLI Ready");
                 </div>
                 <div>
                   <h3 className="font-bold text-sm sm:text-base text-zinc-100">Model Catalog Picker & Modality Tagging</h3>
-                  <p className="text-xs text-zinc-400">Select active models for live checks or fetch the full catalog from providers.</p>
+                  <p className="text-xs text-zinc-400">Complete paginated models catalog fetched across providers.</p>
                 </div>
               </div>
               <button
@@ -830,7 +855,7 @@ console.log("AI Health Check CLI Ready");
               </button>
             </div>
 
-            {/* Sub-toolbar: Provider select + Fetch button */}
+            {/* Sub-toolbar */}
             <div className="bg-zinc-950/60 px-5 py-3 border-b border-zinc-800/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shrink-0">
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 <select
@@ -844,19 +869,19 @@ console.log("AI Health Check CLI Ready");
                 </select>
 
                 <button
-                  onClick={handleFetchAllModels}
+                  onClick={handleFetchAllCatalogs}
                   disabled={isFetchingModels}
                   className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer disabled:opacity-50 shrink-0 flex items-center gap-1.5"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isFetchingModels ? 'animate-spin' : ''}`} />
-                  <span>{isFetchingModels ? 'Fetching...' : 'Fetch All Catalogs'}</span>
+                  <span>{isFetchingModels ? 'Fetching Pages...' : 'Fetch Full Catalogs'}</span>
                 </button>
               </div>
 
               <div className="w-full sm:w-64">
                 <input
                   type="text"
-                  placeholder="Filter models..."
+                  placeholder="Search model ID..."
                   value={modelPickerSearch}
                   onChange={(e) => setModelPickerSearch(e.target.value)}
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500"
@@ -864,18 +889,29 @@ console.log("AI Health Check CLI Ready");
               </div>
             </div>
 
-            {/* Modality filter pills */}
-            <div className="px-5 py-2.5 bg-zinc-950/40 border-b border-zinc-800/60 flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs">
-              <span className="text-zinc-500 mr-1 font-mono">Modality:</span>
-              {(['all', 'chat', 'embeddings', 'audio_image', 'other'] as const).map(tab => (
+            {/* Categorized filter pills with live counts */}
+            <div className="px-5 py-2.5 bg-zinc-950/40 border-b border-zinc-800/60 flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs scrollbar-none whitespace-nowrap">
+              <span className="text-zinc-500 mr-1 font-mono">Category:</span>
+              {[
+                { id: 'all', label: 'All', count: catalogForSelectedProvider.totalCount },
+                { id: 'chat', label: 'Chat', count: modalityCountsForSelected['chat'] || 0 },
+                { id: 'coding', label: 'Coding', count: modalityCountsForSelected['coding'] || 0 },
+                { id: 'embeddings', label: 'Embeddings', count: modalityCountsForSelected['embeddings'] || 0 },
+                { id: 'audio', label: 'Audio', count: modalityCountsForSelected['audio'] || 0 },
+                { id: 'image', label: 'Image', count: modalityCountsForSelected['image'] || 0 },
+                { id: 'video', label: 'Video', count: modalityCountsForSelected['video'] || 0 },
+                { id: 'rerank', label: 'Rerank', count: modalityCountsForSelected['rerank'] || 0 },
+                { id: 'other', label: 'Other', count: modalityCountsForSelected['other'] || 0 }
+              ].map(tab => (
                 <button
-                  key={tab}
-                  onClick={() => setModelPickerModalityTab(tab)}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer uppercase text-[11px] whitespace-nowrap ${
-                    modelPickerModalityTab === tab ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  key={tab.id}
+                  onClick={() => setModelPickerModalityTab(tab.id)}
+                  className={`px-3 py-1 rounded-md font-medium transition-colors cursor-pointer uppercase text-[11px] whitespace-nowrap inline-flex items-center gap-1.5 ${
+                    modelPickerModalityTab === tab.id ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  {tab.replace('_', '/')}
+                  <span>{tab.label}</span>
+                  <span className="px-1.5 py-0.2 rounded bg-black/30 text-[10px] font-mono">{tab.count}</span>
                 </button>
               ))}
             </div>
@@ -885,28 +921,56 @@ console.log("AI Health Check CLI Ready");
               <div className="space-y-2">
                 {filteredModelsInPicker.length === 0 ? (
                   <div className="text-center py-8 text-zinc-500 text-xs">
-                    No models found matching criteria. Use manual custom ID below.
+                    No models found in this category. Use manual custom ID below.
                   </div>
                 ) : (
                   filteredModelsInPicker.map((m, idx) => {
                     const isSelected = providerModels[selectedProviderForPicker] === m.id;
+                    const isBatchSelected = (batchSelectedModels[selectedProviderForPicker] || []).includes(m.id);
+
                     return (
                       <div
                         key={idx}
-                        onClick={() => {
+                        className={`flex items-center justify-between p-3 rounded-xl border transition-all ${
+                          isSelected ? 'bg-indigo-950/40 border-indigo-500 text-white' : 'bg-zinc-950 border-zinc-800 text-zinc-300'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 cursor-pointer flex-1" onClick={() => {
                           const updated = { ...providerModels, [selectedProviderForPicker]: m.id };
                           setProviderModels(updated);
                           saveToStorage(providerKeys, customConfigs, updated);
-                        }}
-                        className={`flex items-center justify-between p-3 rounded-xl border transition-all cursor-pointer ${
-                          isSelected ? 'bg-indigo-950/40 border-indigo-500 text-white' : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        }}>
                           <code className="font-mono text-xs text-indigo-300 truncate">{m.id}</code>
                           {getModalityBadge(m.modality)}
                         </div>
-                        {isSelected && <Check className="w-4 h-4 text-indigo-400 shrink-0" />}
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            onClick={() => {
+                              const current = batchSelectedModels[selectedProviderForPicker] || [];
+                              const next = current.includes(m.id) ? current.filter(x => x !== m.id) : [...current, m.id];
+                              setBatchSelectedModels({ ...batchSelectedModels, [selectedProviderForPicker]: next });
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] border transition-colors cursor-pointer ${
+                              isBatchSelected ? 'bg-indigo-600 text-white border-indigo-500' : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                            }`}
+                          >
+                            {isBatchSelected ? 'Batch Selected' : 'Add to Batch'}
+                          </button>
+
+                          <button
+                            onClick={() => {
+                              const updated = { ...providerModels, [selectedProviderForPicker]: m.id };
+                              setProviderModels(updated);
+                              saveToStorage(providerKeys, customConfigs, updated);
+                            }}
+                            className={`px-3 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
+                              isSelected ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                            }`}
+                          >
+                            {isSelected ? 'Primary' : 'Select'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })
@@ -942,12 +1006,130 @@ console.log("AI Health Check CLI Ready");
               </div>
             </div>
 
-            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end shrink-0">
+            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-between items-center shrink-0">
+              <span className="text-xs text-zinc-400 font-mono">
+                Catalog total: {catalogForSelectedProvider.totalCount} models {catalogForSelectedProvider.truncated ? '(truncated)' : ''}
+              </span>
               <button
                 onClick={() => setIsModelPickerOpen(false)}
                 className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-sm"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Skill Importer & Auto-Selector Modal */}
+      {isSkillImportOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-lg bg-amber-500/15 text-amber-400">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm sm:text-base text-zinc-100">Import Skills & CLI Auto-Selector</h3>
+                  <p className="text-xs text-zinc-400">Paste SKILL.md or pick a preset to automatically route the best model.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsSkillImportOpen(false)}
+                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+              <div>
+                <label className="text-zinc-400 block mb-1.5 font-semibold">Quick Presets:</label>
+                <div className="flex flex-wrap gap-2">
+                  {SKILL_PRESETS.map(preset => (
+                    <button
+                      key={preset.id}
+                      onClick={() => setSkillImportText(`Skill: ${preset.name}\nDescription: ${preset.description}`)}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors cursor-pointer border border-zinc-700"
+                    >
+                      {preset.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-zinc-400 block mb-1.5 font-semibold">Target CLI:</label>
+                <select
+                  value={selectedCliTarget}
+                  onChange={(e) => setSelectedCliTarget(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                >
+                  <option value="Claude CLI">Claude CLI</option>
+                  <option value="Codex CLI">Codex CLI</option>
+                  <option value="Gemini CLI">Gemini CLI</option>
+                  <option value="Custom CLI">Custom CLI</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-zinc-400 block mb-1.5 font-semibold">Paste SKILL.md or Skill Definition:</label>
+                <textarea
+                  rows={6}
+                  value={skillImportText}
+                  onChange={(e) => setSkillImportText(e.target.value)}
+                  placeholder="Paste skill markdown here..."
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs font-mono text-zinc-200 focus:outline-none focus:border-indigo-500 resize-none"
+                />
+              </div>
+
+              <button
+                onClick={() => {
+                  const allModelsFlat: ModelInfo[] = [];
+                  Object.values(fetchedCatalogs).forEach(c => allModelsFlat.push(...c.models));
+                  if (allModelsFlat.length === 0) {
+                    PROVIDERS_REGISTRY.forEach(p => allModelsFlat.push(...p.knownModels));
+                  }
+                  const res = resolveSkillModelSelection(skillImportText, allModelsFlat, selectedCliTarget);
+                  setSkillAutoResult(res);
+                }}
+                className="w-full py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition-colors cursor-pointer"
+              >
+                Auto-Select Best Model for Skill
+              </button>
+
+              {skillAutoResult && (
+                <div className="bg-zinc-950 border border-amber-500/40 rounded-xl p-4 space-y-3 animate-fadeIn">
+                  <div className="flex items-center justify-between">
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[11px] border border-amber-500/30">
+                      {skillAutoResult.badgeText}
+                    </span>
+                    <code className="text-indigo-300 font-mono text-xs font-bold">{skillAutoResult.selectedModel.id}</code>
+                  </div>
+                  <p className="text-zinc-400 text-[11px] leading-relaxed">{skillAutoResult.explanation}</p>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      onClick={() => {
+                        const snippet = `export AI_MODEL="${skillAutoResult.selectedModel.id}"\n# Configured for ${selectedCliTarget}`;
+                        copyToClipboard(snippet, 'snippet');
+                      }}
+                      className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedSnippet ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedSnippet ? 'Copied Snippet!' : 'Copy CLI Snippet'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end shrink-0">
+              <button
+                onClick={() => setIsSkillImportOpen(false)}
+                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Close
               </button>
             </div>
           </div>
@@ -965,7 +1147,7 @@ console.log("AI Health Check CLI Ready");
                 </div>
                 <div>
                   <h3 className="font-bold text-sm sm:text-base text-zinc-100">Configure Provider Keys & Overrides</h3>
-                  <p className="text-[11px] sm:text-xs text-zinc-400">Saved in browser <code className="text-indigo-300">localStorage</code>.</p>
+                  <p className="text-[11px] sm:text-xs text-zinc-400">Typing a key triggers debounced auto-catalog fetch.</p>
                 </div>
               </div>
               <button
@@ -980,7 +1162,7 @@ console.log("AI Health Check CLI Ready");
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {PROVIDERS_REGISTRY.map((p) => {
                   const currentKey = providerKeys[p.id] || '';
-                  const cfg = customConfigs[p.id] || {};
+                  const catalogInfo = fetchedCatalogs[p.id];
                   return (
                     <div key={p.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
                       <div className="flex items-center justify-between">
@@ -990,7 +1172,11 @@ console.log("AI Health Check CLI Ready");
                             {p.envKeyName}
                           </span>
                         </div>
-                        <span className="text-[10px] font-mono text-zinc-500">{p.family}</span>
+                        {catalogInfo ? (
+                          <span className="text-[10px] font-mono text-emerald-400">{catalogInfo.totalCount} models loaded</span>
+                        ) : (
+                          <span className="text-[10px] font-mono text-zinc-500">{p.family}</span>
+                        )}
                       </div>
 
                       <div className="space-y-2">
@@ -1004,6 +1190,7 @@ console.log("AI Health Check CLI Ready");
                               const updated = { ...providerKeys, [p.id]: e.target.value };
                               setProviderKeys(updated);
                               saveToStorage(updated, customConfigs, providerModels);
+                              triggerAutoCatalogFetch(updated);
                             }}
                             className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-xs text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
                           />
@@ -1057,7 +1244,7 @@ console.log("AI Health Check CLI Ready");
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-zinc-400 uppercase tracking-wider font-sans font-semibold">SKILL.md</span>
                   <button
-                    onClick={() => copyToClipboard(generatedSkillBundle.skillMd, true)}
+                    onClick={() => copyToClipboard(generatedSkillBundle.skillMd, 'skill')}
                     className="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center gap-1.5 transition-colors cursor-pointer font-sans"
                   >
                     {copiedSkill ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -1073,7 +1260,7 @@ console.log("AI Health Check CLI Ready");
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-zinc-400 uppercase tracking-wider font-sans font-semibold">check.mjs</span>
                   <button
-                    onClick={() => copyToClipboard(generatedSkillBundle.checkMjs, true)}
+                    onClick={() => copyToClipboard(generatedSkillBundle.checkMjs, 'skill')}
                     className="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center gap-1.5 transition-colors cursor-pointer font-sans"
                   >
                     <Copy className="w-3.5 h-3.5" />
@@ -1142,7 +1329,7 @@ console.log("AI Health Check CLI Ready");
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-zinc-400 text-xs uppercase tracking-wider font-sans font-semibold">Error / Response Payload</span>
                   <button
-                    onClick={() => copyToClipboard(rawModalItem.error || 'Success')}
+                    onClick={() => copyToClipboard(rawModalItem.error || 'Success', 'raw')}
                     className="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center gap-1.5 transition-colors cursor-pointer font-sans"
                   >
                     {copiedRaw ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
