@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json.schemastore.org/wrangler.json",
+  "name": "ai-health-check-monitor",
+  "compatibility_date": "2026-12-04",
+  "pages_build_output_dir": "./dist",
+  "compatibility_flags": ["nodejs_compat"]
+}
