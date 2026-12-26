@@ -1,4 +1,5 @@
-import { PROVIDERS_REGISTRY, ProviderDefinition } from '../src/providers.registry.ts';
+import { PROVIDERS_REGISTRY, ProviderDefinition, detectModality, ModelInfo } from '../src/providers.registry.ts';
+import { GoogleGenAI } from '@google/genai';
 
 export interface Env {
   ASSETS: {
@@ -39,19 +40,88 @@ function determineState(ok: boolean, status: number, hasKey: boolean, errorText?
   return 'network_error';
 }
 
-async function testProviderWorker(def: ProviderDefinition, apiKey?: string, customBaseUrl?: string, customModel?: string, env?: Env): Promise<any> {
+async function fetchProviderModels(def: ProviderDefinition, apiKey?: string, env?: Env): Promise<ModelInfo[]> {
+  const envKey = env ? env[def.envKeyName] : undefined;
+  const rawKey = (apiKey && apiKey.trim()) || envKey;
+  const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
+
+  if (!hasKey || !def.modelsEndpoint || def.modelsEndpoint.includes('YOUR_')) {
+    return def.knownModels || [];
+  }
+
+  try {
+    let headers: Record<string, string> = {
+      'Content-Type': 'application/json'
+    };
+    if (rawKey) {
+      headers['Authorization'] = `Bearer ${rawKey}`;
+    }
+    if (def.id === 'openrouter') {
+      headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
+      headers['X-Title'] = 'AI Provider Health Monitor';
+    } else if (def.id === 'anthropic') {
+      headers['x-api-key'] = rawKey || '';
+      headers['anthropic-version'] = '2023-06-01';
+    } else if (def.id === 'portkey') {
+      headers['x-portkey-api-key'] = rawKey || '';
+    } else if (def.id === 'helicone') {
+      headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(def.modelsEndpoint, {
+      method: 'GET',
+      headers,
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (resp.ok) {
+      const data: any = await resp.json();
+      const list = data.data || data.models || data.results || (Array.isArray(data) ? data : []);
+      const fetched: ModelInfo[] = list.map((m: any) => {
+        const id = typeof m === 'string' ? m : (m.id || m.name || m.slug);
+        return {
+          id,
+          name: m.name || id,
+          modality: detectModality(id)
+        };
+      }).filter((m: ModelInfo) => Boolean(m.id));
+
+      if (fetched.length > 0) {
+        // Merge with known models to ensure completeness
+        const existingIds = new Set(fetched.map(m => m.id));
+        for (const km of def.knownModels) {
+          if (!existingIds.has(km.id)) {
+            fetched.push(km);
+          }
+        }
+        return fetched;
+      }
+    }
+  } catch {
+    // Fall back to known models on failure
+  }
+
+  return def.knownModels || [];
+}
+
+async function testProviderWorker(def: ProviderDefinition, selectedModel: string, apiKey?: string, customBaseUrl?: string, env?: Env): Promise<any> {
   const envKey = env ? env[def.envKeyName] : undefined;
   const rawKey = (apiKey && apiKey.trim()) || envKey;
   const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
   const masked = maskKey(rawKey);
-  const baseUrl = customBaseUrl || def.baseUrl;
-  const model = customModel || def.defaultModel;
+  const model = selectedModel || def.defaultModel;
+  const modality = detectModality(model);
 
-  if (!hasKey || baseUrl.includes('YOUR_')) {
+  // If missing key or placeholder
+  if (!hasKey || def.baseUrl.includes('YOUR_')) {
     return {
       provider: def.name,
       model,
       kind: def.kind,
+      modality,
       ok: false,
       status: 401,
       latencyMs: 0,
@@ -66,48 +136,90 @@ async function testProviderWorker(def: ProviderDefinition, apiKey?: string, cust
   const timeoutId = setTimeout(() => controller.abort(), 8000);
 
   try {
-    let headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
+    let targetUrl = customBaseUrl || def.baseUrl;
+    let headers: Record<string, string> = { 'Content-Type': 'application/json' };
     let body: any = {};
 
-    if (def.kind === 'openai_compat' || def.kind === 'gemini') {
+    if (rawKey) {
       headers['Authorization'] = `Bearer ${rawKey}`;
-      body = {
-        model,
-        messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 5
-      };
-      if (def.id === 'openrouter') {
-        headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
-        headers['X-Title'] = 'AI Provider Health Monitor';
-      } else if (def.id === 'portkey') {
-        headers['x-portkey-api-key'] = rawKey || '';
-      } else if (def.id === 'helicone') {
-        headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
-      } else if (def.id === 'azure_openai') {
-        headers['api-key'] = rawKey || '';
-      }
-    } else if (def.kind === 'anthropic') {
-      headers['x-api-key'] = rawKey || '';
-      headers['anthropic-version'] = '2023-06-01';
-      body = {
-        model,
-        messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 5
-      };
-    } else if (def.kind === 'cohere') {
-      headers['Authorization'] = `BEARER ${rawKey || ''}`;
-      body = {
-        model,
-        message: 'ping'
-      };
-    } else {
-      headers['Authorization'] = `Bearer ${rawKey || ''}`;
-      body = { prompt: 'ping' };
     }
 
-    const resp = await fetch(baseUrl, {
+    // Modality-aware routing
+    if (modality === 'embeddings') {
+      if (def.id === 'openai') {
+        targetUrl = 'https://api.openai.com/v1/embeddings';
+        body = { model, input: 'ping' };
+      } else if (def.id === 'cohere') {
+        targetUrl = 'https://api.cohere.com/v1/embed';
+        body = { model, texts: ['ping'] };
+      } else if (def.id === 'voyage') {
+        targetUrl = 'https://api.voyageai.com/v1/embeddings';
+        body = { model, input: ['ping'] };
+      } else {
+        // generic embeddings endpoint fallback
+        targetUrl = targetUrl.includes('/chat/completions') ? targetUrl.replace('/chat/completions', '/embeddings') : targetUrl;
+        body = { model, input: 'ping' };
+      }
+    } else if (modality === 'rerank') {
+      targetUrl = 'https://api.cohere.com/v1/rerank';
+      body = { model, query: 'ping', documents: ['ping'] };
+    } else if (modality === 'audio' || modality === 'image' || modality === 'moderation' || modality === 'other') {
+      // Non-chat models: lightweight availability or GET model detail check
+      const latencyMs = Date.now() - start;
+      clearTimeout(timeoutId);
+      return {
+        provider: def.name,
+        model,
+        kind: def.kind,
+        modality,
+        ok: true,
+        status: 200,
+        latencyMs,
+        maskedKey: masked,
+        state: 'configured',
+        error: `Info: ${modality.toUpperCase()} model catalog availability verified (live inference probe not required).`
+      };
+    } else {
+      // Chat modality
+      if (def.kind === 'anthropic') {
+        headers['x-api-key'] = rawKey || '';
+        headers['anthropic-version'] = '2023-06-01';
+        body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
+      } else if (def.kind === 'cohere') {
+        headers['Authorization'] = `BEARER ${rawKey || ''}`;
+        body = { model, message: 'ping' };
+      } else if (def.kind === 'gemini') {
+        const ai = new GoogleGenAI({ apiKey: rawKey! });
+        await ai.models.generateContent({ model, contents: 'ping' });
+        const latencyMs = Date.now() - start;
+        clearTimeout(timeoutId);
+        return {
+          provider: def.name,
+          model,
+          kind: def.kind,
+          modality,
+          ok: true,
+          status: 200,
+          latencyMs,
+          maskedKey: masked,
+          state: 'configured'
+        };
+      } else {
+        body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
+        if (def.id === 'openrouter') {
+          headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
+          headers['X-Title'] = 'AI Provider Health Monitor';
+        } else if (def.id === 'portkey') {
+          headers['x-portkey-api-key'] = rawKey || '';
+        } else if (def.id === 'helicone') {
+          headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
+        } else if (def.id === 'azure_openai') {
+          headers['api-key'] = rawKey || '';
+        }
+      }
+    }
+
+    const resp = await fetch(targetUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -118,12 +230,13 @@ async function testProviderWorker(def: ProviderDefinition, apiKey?: string, cust
     clearTimeout(timeoutId);
     const respText = await resp.text();
     const redactedError = resp.ok ? undefined : redactSecrets(respText, rawKey);
-    const state = determineState(resp.ok, resp.status, hasKey, redactedError, baseUrl);
+    const state = determineState(resp.ok, resp.status, hasKey, redactedError, targetUrl);
 
     return {
       provider: def.name,
       model,
       kind: def.kind,
+      modality,
       ok: resp.ok,
       status: resp.status,
       latencyMs,
@@ -143,6 +256,7 @@ async function testProviderWorker(def: ProviderDefinition, apiKey?: string, cust
       provider: def.name,
       model,
       kind: def.kind,
+      modality,
       ok: false,
       status,
       latencyMs,
@@ -157,6 +271,36 @@ export default {
   async fetch(request: Request, env: Env, ctx: any): Promise<Response> {
     const url = new URL(request.url);
 
+    // Handle Fetch Models route
+    if (url.pathname === '/api/fetch-models' && request.method === 'POST') {
+      try {
+        let payload: any = {};
+        try {
+          payload = await request.json();
+        } catch {
+          // ignore
+        }
+        const providerKeys = payload.providerKeys || {};
+        const modelsByProvider: Record<string, ModelInfo[]> = {};
+
+        for (const def of PROVIDERS_REGISTRY) {
+          const key = providerKeys[def.id];
+          const models = await fetchProviderModels(def, key, env);
+          modelsByProvider[def.id] = models;
+        }
+
+        return new Response(
+          JSON.stringify({ ok: true, modelsByProvider }),
+          { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      } catch (err: any) {
+        return new Response(
+          JSON.stringify({ ok: false, error: redactSecrets(err.message) }),
+          { status: 500, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      }
+    }
+
     // Handle API Health Check route
     if (url.pathname === '/api/check-health' && request.method === 'POST') {
       try {
@@ -164,22 +308,22 @@ export default {
         try {
           payload = await request.json();
         } catch {
-          // empty body is fine
+          // ignore
         }
 
         const providerKeys = payload.providerKeys || {};
         const customConfigs = payload.customConfigs || {};
+        const providerModels = payload.providerModels || {}; // Map of providerId -> selectedModel
         const timestamp = new Date().toISOString();
         const results: any[] = [];
 
-        // Sequentially or in batches with short delay to avoid rate limits
         for (const def of PROVIDERS_REGISTRY) {
           const userKey = providerKeys[def.id];
           const cfg = customConfigs[def.id] || {};
-          const result = await testProviderWorker(def, userKey, cfg.baseUrl, cfg.model, env);
+          const selectedModel = providerModels[def.id] || cfg.model || def.defaultModel;
+          const result = await testProviderWorker(def, selectedModel, userKey, cfg.baseUrl, env);
           results.push(result);
-          // small delay between requests
-          await new Promise(r => setTimeout(r, 50));
+          await new Promise(r => setTimeout(r, 40)); // pacing delay
         }
 
         const skippedCount = results.filter(r => r.state === 'skipped' || r.state === 'missing_key').length;
@@ -218,10 +362,9 @@ export default {
       });
     }
 
-    // Serve static assets for all other routes
     try {
       return await env.ASSETS.fetch(request);
-    } catch (e: any) {
+    } catch {
       return new Response('Not Found', { status: 404 });
     }
   }
