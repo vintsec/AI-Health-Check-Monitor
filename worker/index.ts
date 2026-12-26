@@ -27,8 +27,8 @@ function redactSecrets(text?: string, key?: string): string {
     .replace(/Bearer\s+[a-zA-Z0-9-_.]+/gi, 'Bearer [REDACTED_TOKEN]');
 }
 
-function determineState(ok: boolean, status: number, hasKey: boolean, errorText?: string, baseUrl?: string): string {
-  if (!hasKey || (baseUrl && baseUrl.includes('YOUR_'))) return 'missing_key';
+function determineState(ok: boolean, status: number, hasKey: boolean, errorText?: string, baseUrl?: string, authHeader?: string): string {
+  if (authHeader !== 'none' && (!hasKey || (baseUrl && baseUrl.includes('YOUR_')))) return 'missing_key';
   if (baseUrl && baseUrl.startsWith('https://YOUR_')) return 'skipped';
   if (ok) return 'configured';
   if (status === 429) return 'quota_429';
@@ -43,8 +43,10 @@ function determineState(ok: boolean, status: number, hasKey: boolean, errorText?
 async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: string, customBaseUrl?: string, env?: Env): Promise<{ models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }> {
   const envKey = env ? env[def.envKeyName] : undefined;
   const rawKey = (apiKey && apiKey.trim()) || envKey;
-  const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
-  const modelsEndpoint = def.modelsEndpoint || def.baseUrl.replace(/\/chat\/completions|\/messages|\/chat|\/embeddings/g, '/models');
+  const authMode = (def as any).authHeader || 'bearer';
+  const hasKey = authMode === 'none' || Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
+  const base = customBaseUrl || def.baseUrl;
+  const modelsEndpoint = def.modelsEndpoint || (base.includes('/chat/completions') ? base.replace('/chat/completions', '/models') : `${base.replace(/\/+$/, '')}/models`);
 
   const seenIds = new Set<string>();
   const allModels: ModelInfo[] = [];
@@ -64,13 +66,12 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
 
   try {
     let headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (rawKey) headers['Authorization'] = `Bearer ${rawKey}`;
+    if (authMode === 'bearer' && rawKey) headers['Authorization'] = `Bearer ${rawKey}`;
+    else if (authMode === 'x-api-key' && rawKey) headers['x-api-key'] = rawKey;
+
     if (def.id === 'openrouter') {
       headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
       headers['X-Title'] = 'AI Provider Health Monitor';
-    } else if (def.id === 'anthropic') {
-      headers['x-api-key'] = rawKey || '';
-      headers['anthropic-version'] = '2023-06-01';
     }
 
     const controller = new AbortController();
@@ -111,7 +112,8 @@ async function fetchProviderModelsPaginated(def: ProviderDefinition, apiKey?: st
 async function testProviderWorker(def: ProviderDefinition, selectedModel: string, apiKey?: string, customBaseUrl?: string, env?: Env): Promise<any> {
   const envKey = env ? env[def.envKeyName] : undefined;
   const rawKey = (apiKey && apiKey.trim()) || envKey;
-  const hasKey = Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
+  const authMode = (def as any).authHeader || 'bearer';
+  const hasKey = authMode === 'none' || Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));
   const masked = maskKey(rawKey);
   const model = selectedModel || def.defaultModel;
   const modality = detectModality(model);
@@ -144,8 +146,10 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
     let headers: Record<string, string> = { 'Content-Type': 'application/json' };
     let body: any = {};
 
-    if (rawKey) {
+    if (authMode === 'bearer' && rawKey) {
       headers['Authorization'] = `Bearer ${rawKey}`;
+    } else if (authMode === 'x-api-key' && rawKey) {
+      headers['x-api-key'] = rawKey;
     }
 
     if (modality === 'embeddings') {
@@ -172,46 +176,38 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
         rawSnippet: `Info: ${modality.toUpperCase()} model catalog availability verified.`
       };
     } else {
-      if (def.kind === 'anthropic') {
+      if (def.kind === 'anthropic' || def.kind === 'anthropic_compat') {
         headers['x-api-key'] = rawKey || '';
         headers['anthropic-version'] = '2023-06-01';
         body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
-      } else if (def.kind === 'cohere') {
+      } else if (def.kind === 'cohere' || def.kind === 'cohere_native') {
         headers['Authorization'] = `BEARER ${rawKey || ''}`;
         body = { model, message: 'ping' };
-      } else if (def.kind === 'gemini') {
-        const ai = new GoogleGenAI({ apiKey: rawKey! });
-        await ai.models.generateContent({ model, contents: 'ping' });
-        const latencyMs = Date.now() - start;
-        clearTimeout(timeoutId);
-        return {
-          provider: def.name,
-          model,
-          kind: def.kind,
-          modality,
-          ok: true,
-          status: 200,
-          httpStatus: 200,
-          latencyMs,
-          maskedKey: masked,
-          state: 'configured',
-          urlTested: targetUrl,
-          modelTested: model,
-          errorMessage: null,
-          rawSnippet: 'OK'
-        };
+      } else if (def.kind === 'gemini' || def.kind === 'gemini_native') {
+        if (rawKey) {
+          const ai = new GoogleGenAI({ apiKey: rawKey });
+          await ai.models.generateContent({ model, contents: 'ping' });
+          const latencyMs = Date.now() - start;
+          clearTimeout(timeoutId);
+          return {
+            provider: def.name,
+            model,
+            kind: def.kind,
+            modality,
+            ok: true,
+            status: 200,
+            httpStatus: 200,
+            latencyMs,
+            maskedKey: masked,
+            state: 'configured',
+            urlTested: targetUrl,
+            modelTested: model,
+            errorMessage: null,
+            rawSnippet: 'OK'
+          };
+        }
       } else {
         body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };
-        if (def.id === 'openrouter') {
-          headers['HTTP-Referer'] = env?.APP_URL || 'https://ai-health-check-monitor.pages.dev';
-          headers['X-Title'] = 'AI Provider Health Monitor';
-        } else if (def.id === 'portkey') {
-          headers['x-portkey-api-key'] = rawKey || '';
-        } else if (def.id === 'helicone') {
-          headers['Helicone-Auth'] = `Bearer ${rawKey || ''}`;
-        } else if (def.id === 'azure_openai') {
-          headers['api-key'] = rawKey || '';
-        }
       }
     }
 
@@ -226,7 +222,7 @@ async function testProviderWorker(def: ProviderDefinition, selectedModel: string
     clearTimeout(timeoutId);
     const respText = await resp.text();
     const redactedSnippet = redactSecrets(respText, rawKey).slice(0, 500);
-    const state = determineState(resp.ok, resp.status, hasKey, redactedSnippet, targetUrl);
+    const state = determineState(resp.ok, resp.status, hasKey, redactedSnippet, targetUrl, authMode);
 
     return {
       provider: def.name,
@@ -281,9 +277,11 @@ export default {
         try { payload = await request.json(); } catch {}
         const providerKeys = payload.providerKeys || {};
         const customConfigs = payload.customConfigs || {};
+        const customProviders = payload.customProviders || [];
+        const allDefs = [...PROVIDERS_REGISTRY, ...customProviders];
         const catalogsByProvider: Record<string, any> = {};
 
-        for (const def of PROVIDERS_REGISTRY) {
+        for (const def of allDefs) {
           const key = providerKeys[def.id];
           const cfg = customConfigs[def.id] || {};
           const catalog = await fetchProviderModelsPaginated(def, key, cfg.baseUrl, env);
@@ -306,8 +304,9 @@ export default {
       try {
         let payload: any = {};
         try { payload = await request.json(); } catch {}
-        const { providerId, apiKey, baseUrl, model } = payload;
-        const def = PROVIDERS_REGISTRY.find(p => p.id === providerId);
+        const { providerId, apiKey, baseUrl, model, providerDefinition } = payload;
+        const allDefs = [...PROVIDERS_REGISTRY, ...(payload.customProviders || [])];
+        const def = allDefs.find(p => p.id === providerId) || providerDefinition;
         if (!def) {
           return new Response(JSON.stringify({ ok: false, error: 'Provider not found' }), { status: 400, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } });
         }
@@ -332,10 +331,12 @@ export default {
         const providerKeys = payload.providerKeys || {};
         const customConfigs = payload.customConfigs || {};
         const providerModels = payload.providerModels || {};
+        const customProviders = payload.customProviders || [];
+        const allDefs = [...PROVIDERS_REGISTRY, ...customProviders];
         const timestamp = new Date().toISOString();
         const results: any[] = [];
 
-        for (const def of PROVIDERS_REGISTRY) {
+        for (const def of allDefs) {
           const userKey = providerKeys[def.id];
           const cfg = customConfigs[def.id] || {};
           const selectedModel = providerModels[def.id] || cfg.model || def.defaultModel;
