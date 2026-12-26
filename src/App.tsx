@@ -33,7 +33,10 @@ import {
   EyeOff,
   RotateCcw,
   Play,
-  CheckSquare
+  CheckSquare,
+  Plus,
+  Trash2,
+  Edit
 } from 'lucide-react';
 import { PROVIDERS_REGISTRY, ProviderDefinition, ModelInfo, ModelModality, SKILL_PRESETS, resolveSkillModelSelection } from './providers.registry.ts';
 
@@ -85,8 +88,12 @@ const STORAGE_KEYS_KEY = 'ai_monitor_provider_keys';
 const STORAGE_CONFIGS_KEY = 'ai_monitor_custom_configs';
 const STORAGE_MODELS_KEY = 'fetchedModelsByProvider';
 const STORAGE_SELECTED_MODELS_KEY = 'ai_monitor_selected_models';
+const STORAGE_CUSTOM_PROVIDERS_KEY = 'ai_monitor_custom_providers';
 
 export default function App() {
+  const [customProviders, setCustomProviders] = useState<ProviderDefinition[]>([]);
+  const allProviders = useMemo(() => [...PROVIDERS_REGISTRY, ...customProviders], [customProviders]);
+
   const [data, setData] = useState<DashboardPayload>(INITIAL_DATA);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'working' | 'failing' | 'configured' | 'skipped' | 'missing_key' | 'quota_429' | 'auth_401_403' | 'outage_5xx' | 'network_error'>('all');
@@ -98,6 +105,19 @@ export default function App() {
   const [fetchedCatalogs, setFetchedCatalogs] = useState<Record<string, { models: ModelInfo[]; totalCount: number; truncated: boolean; modalitiesCounts: Record<string, number> }>>({});
   const [providerModels, setProviderModels] = useState<Record<string, string>>({}); // providerId -> selectedModelId
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+
+  // Add Custom Provider Form States
+  const [isAddCustomOpen, setIsAddCustomOpen] = useState(false);
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [customName, setCustomName] = useState('');
+  const [customEnvKeyName, setCustomEnvKeyName] = useState('');
+  const [customProtocol, setCustomProtocol] = useState<'openai_compat' | 'anthropic' | 'gemini' | 'cohere' | 'custom_http'>('openai_compat');
+  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [customModelsUrl, setCustomModelsUrl] = useState('');
+  const [customDefaultModel, setCustomDefaultModel] = useState('');
+  const [customApiKey, setCustomApiKey] = useState('');
+  const [customAuthHeader, setCustomAuthHeader] = useState<'bearer' | 'x-api-key' | 'none'>('bearer');
+  const [customCategory, setCustomCategory] = useState<'frontier' | 'open_weights' | 'gateway' | 'cloud' | 'regional'>('frontier');
 
   // Full-screen Configure Keys states
   const [isConfigureKeysOpen, setIsConfigureKeysOpen] = useState(false);
@@ -147,6 +167,8 @@ export default function App() {
       if (savedModels) setFetchedCatalogs(JSON.parse(savedModels));
       const savedSelectedModels = localStorage.getItem(STORAGE_SELECTED_MODELS_KEY);
       if (savedSelectedModels) setProviderModels(JSON.parse(savedSelectedModels));
+      const savedCustom = localStorage.getItem(STORAGE_CUSTOM_PROVIDERS_KEY);
+      if (savedCustom) setCustomProviders(JSON.parse(savedCustom));
     } catch {
       // ignore
     }
@@ -160,6 +182,83 @@ export default function App() {
     } catch {
       // ignore
     }
+  };
+
+  const saveCustomProviders = (list: ProviderDefinition[]) => {
+    try {
+      setCustomProviders(list);
+      localStorage.setItem(STORAGE_CUSTOM_PROVIDERS_KEY, JSON.stringify(list));
+    } catch {}
+  };
+
+  const handleSaveCustomProvider = () => {
+    if (!customName.trim()) {
+      alert('Provider name is required');
+      return;
+    }
+    if (!customBaseUrl.trim()) {
+      alert('Base URL endpoint is required');
+      return;
+    }
+    const slug = customEnvKeyName.trim() || (customName.toUpperCase().replace(/[^A-Z0-9]/g, '_') + '_API_KEY');
+    const id = editingCustomId || ('custom_' + Math.random().toString(36).slice(2, 9));
+    const def: ProviderDefinition = {
+      id,
+      name: customName.trim(),
+      family: customCategory,
+      defaultModel: customDefaultModel.trim() || 'default-model',
+      baseUrl: customBaseUrl.trim(),
+      modelsEndpoint: customModelsUrl.trim() || undefined,
+      envKeyName: slug,
+      kind: customProtocol,
+      knownModels: customDefaultModel.trim() ? [{ id: customDefaultModel.trim(), modality: 'chat' }] : [{ id: 'default-model', modality: 'chat' }]
+    };
+
+    if (customApiKey.trim()) {
+      const updatedKeys = { ...providerKeys, [id]: customApiKey.trim() };
+      setProviderKeys(updatedKeys);
+      saveToStorage(updatedKeys, customConfigs, providerModels);
+    }
+
+    if (editingCustomId) {
+      const updated = customProviders.map(cp => cp.id === editingCustomId ? def : cp);
+      saveCustomProviders(updated);
+    } else {
+      saveCustomProviders([...customProviders, def]);
+    }
+
+    setIsAddCustomOpen(false);
+    setEditingCustomId(null);
+    setCustomName('');
+    setCustomEnvKeyName('');
+    setCustomBaseUrl('');
+    setCustomModelsUrl('');
+    setCustomDefaultModel('');
+    setCustomApiKey('');
+  };
+
+  const handleDeleteCustomProvider = (id: string) => {
+    if (confirm('Are you sure you want to delete this custom provider?')) {
+      const updated = customProviders.filter(cp => cp.id !== id);
+      saveCustomProviders(updated);
+      const updatedKeys = { ...providerKeys };
+      delete updatedKeys[id];
+      setProviderKeys(updatedKeys);
+      saveToStorage(updatedKeys, customConfigs, providerModels);
+    }
+  };
+
+  const handleEditCustomProvider = (cp: ProviderDefinition) => {
+    setEditingCustomId(cp.id);
+    setCustomName(cp.name);
+    setCustomEnvKeyName(cp.envKeyName);
+    setCustomProtocol(cp.kind as any);
+    setCustomBaseUrl(cp.baseUrl);
+    setCustomModelsUrl(cp.modelsEndpoint || '');
+    setCustomDefaultModel(cp.defaultModel || '');
+    setCustomApiKey(providerKeys[cp.id] || '');
+    setCustomCategory(cp.family);
+    setIsAddCustomOpen(true);
   };
 
   // Debounced catalog fetch on key input
@@ -952,7 +1051,7 @@ console.log("CLI Ready");
 
               <button
                 onClick={() => {
-                  const bundle = JSON.stringify({ providerKeys, customConfigs, providerModels }, null, 2);
+                  const bundle = JSON.stringify({ providerKeys, customConfigs, providerModels, customProviders }, null, 2);
                   copyToClipboard(bundle, 'raw');
                   alert('Exported configuration JSON to clipboard!');
                 }}
@@ -969,6 +1068,10 @@ console.log("CLI Ready");
                       if (parsed.providerKeys) setProviderKeys(parsed.providerKeys);
                       if (parsed.customConfigs) setCustomConfigs(parsed.customConfigs);
                       if (parsed.providerModels) setProviderModels(parsed.providerModels);
+                      if (parsed.customProviders) {
+                        setCustomProviders(parsed.customProviders);
+                        localStorage.setItem(STORAGE_CUSTOM_PROVIDERS_KEY, JSON.stringify(parsed.customProviders));
+                      }
                       saveToStorage(parsed.providerKeys || providerKeys, parsed.customConfigs || customConfigs, parsed.providerModels || providerModels);
                       alert('Configuration imported successfully!');
                     } catch {
@@ -980,13 +1083,32 @@ console.log("CLI Ready");
               >
                 Import JSON
               </button>
+              <button
+                onClick={() => {
+                  setEditingCustomId(null);
+                  setCustomName('');
+                  setCustomEnvKeyName('');
+                  setCustomProtocol('openai_compat');
+                  setCustomBaseUrl('');
+                  setCustomModelsUrl('');
+                  setCustomDefaultModel('');
+                  setCustomApiKey('');
+                  setCustomAuthHeader('bearer');
+                  setCustomCategory('frontier');
+                  setIsAddCustomOpen(true);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>+ Add Custom Provider</span>
+              </button>
             </div>
           </div>
 
           {/* Provider Cards List - Scrollable */}
           <div className="p-4 sm:p-8 overflow-y-auto space-y-4 flex-1">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {PROVIDERS_REGISTRY
+              {allProviders
                 .filter(p => {
                   if (configSearch.trim() && !p.name.toLowerCase().includes(configSearch.toLowerCase())) return false;
                   const hasKey = Boolean(providerKeys[p.id]?.trim());
@@ -1042,6 +1164,24 @@ console.log("CLI Ready");
                           <span className="text-[10px] font-mono font-semibold text-zinc-300">
                             {statusText}
                           </span>
+                          {customProviders.some(cp => cp.id === p.id) && (
+                            <div className="flex items-center gap-1 ml-1">
+                              <button
+                                onClick={() => handleEditCustomProvider(p)}
+                                className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-indigo-400 text-xs cursor-pointer"
+                                title="Edit Custom Provider"
+                              >
+                                <Edit className="w-3 h-3" />
+                              </button>
+                              <button
+                                onClick={() => handleDeleteCustomProvider(p.id)}
+                                className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-rose-400 text-xs cursor-pointer"
+                                title="Delete Custom Provider"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1261,7 +1401,7 @@ console.log("CLI Ready");
                   onChange={(e) => setSelectedProviderForPicker(e.target.value)}
                   className="bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer w-full sm:w-60"
                 >
-                  {PROVIDERS_REGISTRY.map(p => (
+                  {allProviders.map(p => (
                     <option key={p.id} value={p.id}>{p.name}</option>
                   ))}
                 </select>
@@ -1398,6 +1538,168 @@ console.log("CLI Ready");
                 className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-sm"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Custom Provider Modal */}
+      {isAddCustomOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-lg max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
+                  <Plus className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm sm:text-base text-zinc-100">
+                    {editingCustomId ? 'Edit Custom Provider' : 'Add Custom API Provider'}
+                  </h3>
+                  <p className="text-xs text-zinc-400">Configure custom endpoint, protocol adapter, and API key.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsAddCustomOpen(false)}
+                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+              <div className="space-y-1">
+                <label className="text-zinc-400 font-medium">Provider Name (required)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. MegaNova AI"
+                  value={customName}
+                  onChange={(e) => {
+                    setCustomName(e.target.value);
+                    if (!editingCustomId) {
+                      setCustomEnvKeyName(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '_') + '_API_KEY');
+                    }
+                  }}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-zinc-400 font-medium">Env / Key Label</label>
+                <input
+                  type="text"
+                  placeholder="MEGANOVA_API_KEY"
+                  value={customEnvKeyName}
+                  onChange={(e) => setCustomEnvKeyName(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-zinc-400 font-medium">Protocol Type</label>
+                  <select
+                    value={customProtocol}
+                    onChange={(e: any) => setCustomProtocol(e.target.value)}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="openai_compat">OpenAI Compatible (/v1/chat/completions)</option>
+                    <option value="anthropic">Anthropic Messages (/v1/messages)</option>
+                    <option value="gemini">Gemini Native (/v1beta/models)</option>
+                    <option value="cohere">Cohere Chat (/v1/chat)</option>
+                    <option value="custom_http">Custom HTTP GET / POST</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-zinc-400 font-medium">Category Tag</label>
+                  <select
+                    value={customCategory}
+                    onChange={(e: any) => setCustomCategory(e.target.value)}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="frontier">Frontier</option>
+                    <option value="open_weights">Open Weights</option>
+                    <option value="gateway">Gateway</option>
+                    <option value="cloud">Cloud</option>
+                    <option value="regional">Regional</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-zinc-400 font-medium">Base URL Endpoint (required)</label>
+                <input
+                  type="text"
+                  placeholder="https://api.example.com/v1/chat/completions"
+                  value={customBaseUrl}
+                  onChange={(e) => setCustomBaseUrl(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-zinc-400 font-medium">Models Endpoint Override (optional)</label>
+                <input
+                  type="text"
+                  placeholder="https://api.example.com/v1/models"
+                  value={customModelsUrl}
+                  onChange={(e) => setCustomModelsUrl(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-zinc-400 font-medium">Default Model ID</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. custom-model-70b"
+                    value={customDefaultModel}
+                    onChange={(e) => setCustomDefaultModel(e.target.value)}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-zinc-400 font-medium">Auth Header Mode</label>
+                  <select
+                    value={customAuthHeader}
+                    onChange={(e: any) => setCustomAuthHeader(e.target.value)}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="bearer">Bearer Token (Authorization: Bearer &lt;key&gt;)</option>
+                    <option value="x-api-key">x-api-key Header</option>
+                    <option value="none">None (Local / Public)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-zinc-400 font-medium">API Key (optional)</label>
+                <input
+                  type="password"
+                  placeholder="Enter API key..."
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-zinc-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-end gap-3 shrink-0">
+              <button
+                onClick={() => setIsAddCustomOpen(false)}
+                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-medium transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveCustomProvider}
+                className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer shadow-sm"
+              >
+                Save Provider
               </button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-export type AdapterKind = 'openai_compat' | 'anthropic' | 'gemini' | 'cohere' | 'custom_http';
+export type AdapterKind = 'openai_compat' | 'anthropic' | 'anthropic_compat' | 'gemini' | 'gemini_native' | 'cohere' | 'cohere_native' | 'custom_http';
 export type ModelModality = 'chat' | 'coding' | 'embeddings' | 'audio' | 'image' | 'video' | 'rerank' | 'moderation' | 'other';
 
 export interface ModelInfo {
