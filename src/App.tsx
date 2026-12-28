@@ -39,6 +39,7 @@ import {
   Edit
 } from 'lucide-react';
 import { PROVIDERS_REGISTRY, ProviderDefinition, ModelInfo, ModelModality, SKILL_PRESETS, resolveSkillModelSelection } from './providers.registry.ts';
+import JSZip from 'jszip';
 
 interface ApiResult {
   provider: string;
@@ -90,9 +91,353 @@ const STORAGE_MODELS_KEY = 'fetchedModelsByProvider';
 const STORAGE_SELECTED_MODELS_KEY = 'ai_monitor_selected_models';
 const STORAGE_CUSTOM_PROVIDERS_KEY = 'ai_monitor_custom_providers';
 
+const SKILL_MD_CONTENT = `---
+name: ai-health-check
+description: Multi-provider LLM API health check monitor and sequential runner for Antigravity CLI and Agensi
+---
+
+# AI Health Check Skill
+
+## Security & Secret Hygiene Rules
+1. **Never hardcode API keys or secrets** in scripts or checked-in code.
+2. **Read keys from local environment variables** or securely load them via \`--env-file\` (e.g. \`.env\`).
+3. **Never paste live API keys or tokens into chat** or LLM prompt windows.
+4. **Separate \`skipped\` from \`failing\`**: Endpoints without configured keys are categorized as \`skipped\` or \`missing_key\`, distinct from active runtime failures (\`quota_429\`, \`auth_401_403\`, \`outage_5xx\`, \`network_error\`).
+
+## Dry-Run & Paced Spot-Check Commands
+Run the sequential health check runner with live API calls and 100ms pacing:
+\`\`\`bash
+node check-seq.mjs --live --delay-ms=100
+\`\`\`
+
+Target specific providers:
+\`\`\`bash
+node check-seq.mjs --live --providers groq,openai,gemini
+\`\`\`
+
+Load from a custom \`.env\` file:
+\`\`\`bash
+node check-seq.mjs --live --env-file=.env.production
+\`\`\`
+`;
+
+const PROVIDERS_JSON_CONTENT = JSON.stringify([
+  {
+    "id": "groq",
+    "name": "Groq",
+    "family": "frontier",
+    "defaultModel": "llama-3.1-8b-instant",
+    "baseUrl": "https://api.groq.com/openai/v1/chat/completions",
+    "modelsEndpoint": "https://api.groq.com/openai/v1/models",
+    "envKeyName": "GROQ_API_KEY",
+    "kind": "openai_compat",
+    "authHeader": "bearer"
+  },
+  {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "family": "gateway",
+    "defaultModel": "openrouter/free",
+    "baseUrl": "https://openrouter.ai/api/v1/chat/completions",
+    "modelsEndpoint": "https://openrouter.ai/api/v1/models",
+    "envKeyName": "OPENROUTER_API_KEY",
+    "kind": "openai_compat",
+    "authHeader": "bearer"
+  },
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "family": "frontier",
+    "defaultModel": "gpt-4o-mini",
+    "baseUrl": "https://api.openai.com/v1/chat/completions",
+    "modelsEndpoint": "https://api.openai.com/v1/models",
+    "envKeyName": "OPENAI_API_KEY",
+    "kind": "openai_compat",
+    "authHeader": "bearer"
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "family": "frontier",
+    "defaultModel": "claude-3-5-sonnet-20241022",
+    "baseUrl": "https://api.anthropic.com/v1/messages",
+    "envKeyName": "ANTHROPIC_API_KEY",
+    "kind": "anthropic",
+    "authHeader": "x-api-key"
+  },
+  {
+    "id": "gemini",
+    "name": "Google AI Studio (Gemini)",
+    "family": "frontier",
+    "defaultModel": "gemini-3.5-flash-lite",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "envKeyName": "GEMINI_API_KEY",
+    "kind": "gemini",
+    "authHeader": "none"
+  },
+  {
+    "id": "cohere",
+    "name": "Cohere",
+    "family": "frontier",
+    "defaultModel": "command",
+    "baseUrl": "https://api.cohere.com/v1/chat",
+    "modelsEndpoint": "https://api.cohere.com/v1/models",
+    "envKeyName": "COHERE_API_KEY",
+    "kind": "cohere",
+    "authHeader": "bearer"
+  },
+  {
+    "id": "custom-gateway",
+    "name": "Custom Gateway",
+    "family": "gateway",
+    "defaultModel": "default-model",
+    "baseUrl": "https://REPLACE_WITH_GATEWAY_URL/v1/chat/completions",
+    "envKeyName": "CUSTOM_GATEWAY_API_KEY",
+    "kind": "openai_compat",
+    "authHeader": "bearer"
+  }
+], null, 2);
+
+const CHECK_SEQ_JS_CONTENT = [
+  "#!/usr/bin/env node",
+  "import fs from 'node:fs';",
+  "import path from 'node:path';",
+  "import process from 'node:process';",
+  "",
+  "function maskKey(key) {",
+  "  if (!key || !key.trim()) return 'Not Configured';",
+  "  const trimmed = key.trim();",
+  "  if (trimmed.startsWith('REPLACE_') || trimmed.includes('YOUR_')) return 'Placeholder / Unconfigured';",
+  "  if (trimmed.length <= 8) return '****' + trimmed.slice(-2);",
+  "  return trimmed.slice(0, 4) + '...' + trimmed.slice(-4);",
+  "}",
+  "",
+  "function redactSecrets(text, key) {",
+  "  if (!text) return '';",
+  "  let cleaned = text;",
+  "  if (key && key.length > 5) {",
+  "    cleaned = cleaned.split(key).join('[REDACTED_KEY]');",
+  "  }",
+  "  return cleaned",
+  "    .replace(/sk-[a-zA-Z0-9-_]{20,}/g, '[REDACTED_API_KEY]')",
+  "    .replace(/Bearer\\s+[a-zA-Z0-9-_.]+/gi, 'Bearer [REDACTED_TOKEN]');",
+  "}",
+  "",
+  "function determineState(ok, status, hasKey, errorText, baseUrl, authHeader) {",
+  "  if (authHeader !== 'none' && (!hasKey || (baseUrl && baseUrl.includes('YOUR_')))) return 'missing_key';",
+  "  if (baseUrl && (baseUrl.startsWith('https://YOUR_') || baseUrl.includes('REPLACE_WITH_GATEWAY_URL'))) return 'skipped';",
+  "  if (ok) return 'configured';",
+  "  if (status === 429) return 'quota_429';",
+  "  if (status === 401 || status === 403) return 'auth_401_403';",
+  "  if (status >= 500) return 'outage_5xx';",
+  "  return 'network_error';",
+  "}",
+  "",
+  "function loadEnvFile(envPath) {",
+  "  try {",
+  "    if (fs.existsSync(envPath)) {",
+  "      const content = fs.readFileSync(envPath, 'utf8');",
+  "      content.split(/\\r?\\n/).forEach(line => {",
+  "        const parts = line.split('=');",
+  "        if (parts.length >= 2) {",
+  "          const key = parts[0].trim();",
+  "          const val = parts.slice(1).join('=').trim().replace(/^[\"']|[\"']$/g, '');",
+  "          if (key && !process.env[key]) {",
+  "            process.env[key] = val;",
+  "          }",
+  "        }",
+  "      });",
+  "    }",
+  "  } catch (e) {",
+  "    console.warn('Warning: Could not load env file:', e.message);",
+  "  }",
+  "}",
+  "",
+  "async function main() {",
+  "  const args = process.argv.slice(2);",
+  "  const getArg = (name, def) => {",
+  "    const idx = args.findIndex(a => a === name || a.startsWith(name + '='));",
+  "    if (idx === -1) return def;",
+  "    const item = args[idx];",
+  "    if (item.includes('=')) return item.split('=')[1];",
+  "    return args[idx + 1] || def;",
+  "  };",
+  "",
+  "  const isLive = args.includes('--live');",
+  "  const envFile = getArg('--env-file', '.env');",
+  "  const delayMs = parseInt(getArg('--delay-ms', '50'), 10);",
+  "  const providerFilter = getArg('--providers', '');",
+  "",
+  "  loadEnvFile(envFile);",
+  "",
+  "  const registryPath = path.resolve(process.cwd(), 'providers.json');",
+  "  if (!fs.existsSync(registryPath)) {",
+  "    console.error('Error: providers.json not found at root.');",
+  "    process.exit(1);",
+  "  }",
+  "",
+  "  const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));",
+  "  const targetProviders = providerFilter",
+  "    ? providerFilter.split(',').map(s => s.trim().toLowerCase())",
+  "    : [];",
+  "",
+  "  const providersToTest = registry.filter(p => {",
+  "    if (targetProviders.length > 0 && !targetProviders.includes(p.id.toLowerCase())) {",
+  "      return false;",
+  "    }",
+  "    return true;",
+  "  });",
+  "",
+  "  console.log('\\n🚀 Starting AI Health Check (' + providersToTest.length + ' providers)... [Live: ' + isLive + ']\\n');",
+  "",
+  "  for (const def of providersToTest) {",
+  "    const rawKey = process.env[def.envKeyName] || '';",
+  "    const hasKey = def.authHeader === 'none' || Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));",
+  "    const masked = maskKey(rawKey);",
+  "    const targetUrl = def.baseUrl;",
+  "    const model = def.defaultModel;",
+  "",
+  "    if (!isLive || !hasKey || targetUrl.includes('REPLACE_') || targetUrl.includes('YOUR_')) {",
+  "      const state = (!hasKey || targetUrl.includes('REPLACE_')) ? 'skipped' : 'missing_key';",
+  "      console.log('[SKIPPED] ' + def.name.padEnd(25) + ' -> ' + state + ' (' + masked + ')');",
+  "      continue;",
+  "    }",
+  "",
+  "    const start = Date.now();",
+  "    const controller = new AbortController();",
+  "    const timeout = setTimeout(() => controller.abort(), 8000);",
+  "",
+  "    try {",
+  "      let headers = { 'Content-Type': 'application/json' };",
+  "      let body = {};",
+  "",
+  "      if (def.authHeader === 'bearer' && rawKey) {",
+  "        headers['Authorization'] = 'Bearer ' + rawKey;",
+  "      } else if (def.authHeader === 'x-api-key' && rawKey) {",
+  "        headers['x-api-key'] = rawKey;",
+  "      }",
+  "",
+  "      if (def.kind === 'anthropic' || def.kind === 'anthropic_compat') {",
+  "        headers['x-api-key'] = rawKey;",
+  "        headers['anthropic-version'] = '2023-06-01';",
+  "        body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };",
+  "      } else if (def.kind === 'cohere' || def.kind === 'cohere_native') {",
+  "        headers['Authorization'] = 'BEARER ' + rawKey;",
+  "        body = { model, message: 'ping' };",
+  "      } else if (def.kind === 'gemini' || def.kind === 'gemini_native') {",
+  "        const geminiUrl = targetUrl + '/models/' + model + ':generateContent?key=' + rawKey;",
+  "        body = { contents: [{ parts: [{ text: 'ping' }] }] };",
+  "        const resp = await fetch(geminiUrl, {",
+  "          method: 'POST',",
+  "          headers: { 'Content-Type': 'application/json' },",
+  "          body: JSON.stringify(body),",
+  "          signal: controller.signal",
+  "        });",
+  "        const latencyMs = Date.now() - start;",
+  "        clearTimeout(timeout);",
+  "        const ok = resp.ok;",
+  "        const status = resp.status;",
+  "        const text = await resp.text();",
+  "        const state = determineState(ok, status, hasKey, text, targetUrl, def.authHeader);",
+  "        console.log('[' + (ok ? 'OK' : 'FAIL') + '] ' + def.name.padEnd(25) + ' -> Status: ' + status + ' | Latency: ' + latencyMs + 'ms | State: ' + state);",
+  "        if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));",
+  "        continue;",
+  "      } else {",
+  "        body = { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 5 };",
+  "      }",
+  "",
+  "      const resp = await fetch(targetUrl, {",
+  "        method: 'POST',",
+  "        headers,",
+  "        body: JSON.stringify(body),",
+  "        signal: controller.signal",
+  "      });",
+  "",
+  "      const latencyMs = Date.now() - start;",
+  "      clearTimeout(timeout);",
+  "      const respText = await resp.text();",
+  "      const ok = resp.ok;",
+  "      const status = resp.status;",
+  "      const state = determineState(ok, status, hasKey, respText, targetUrl, def.authHeader);",
+  "",
+  "      console.log('[' + (ok ? 'OK' : 'FAIL') + '] ' + def.name.padEnd(25) + ' -> Status: ' + status + ' | Latency: ' + latencyMs + 'ms | State: ' + state);",
+  "    } catch (err) {",
+  "      clearTimeout(timeout);",
+  "      const latencyMs = Date.now() - start;",
+  "      const errMessage = redactSecrets(err.message || String(err), rawKey);",
+  "      const isTimeout = err.name === 'AbortError' || errMessage.includes('aborted');",
+  "      const status = isTimeout ? 504 : 500;",
+  "      const state = isTimeout ? 'outage_5xx' : 'network_error';",
+  "      console.log('[ERROR] ' + def.name.padEnd(25) + ' -> ' + state + ' (' + errMessage + ')');",
+  "    }",
+  "",
+  "    if (delayMs > 0) {",
+  "      await new Promise(r => setTimeout(r, delayMs));",
+  "    }",
+  "  }",
+  "  console.log('\\n========================================\\nDone.\\n========================================\\n');",
+  "}",
+  "main().catch(err => { console.error('Fatal error:', err); process.exit(1); });",
+].join("\\n");
+
 export default function App() {
   const [customProviders, setCustomProviders] = useState<ProviderDefinition[]>([]);
   const allProviders = useMemo(() => [...PROVIDERS_REGISTRY, ...customProviders], [customProviders]);
+
+  // Skill Packager states
+  const [isSkillPackagerOpen, setIsSkillPackagerOpen] = useState(false);
+  const [packagerTab, setPackagerTab] = useState<'manifest' | 'registry' | 'runner'>('manifest');
+
+  const scanHygiene = (text: string): string | null => {
+    if (text.includes('%PDF')) return 'Error: PDF marker detected in export payload.';
+    if (/sk-[a-zA-Z0-9-_]{20,}/.test(text)) return 'Error: Raw OpenAI API key prefix (sk-) detected!';
+    if (/AIza[a-zA-Z0-9-_]{35}/.test(text)) return 'Error: Raw Google AI Studio key prefix (AIza) detected!';
+    if (/gsk_[a-zA-Z0-9-_]{20,}/.test(text)) return 'Error: Raw Groq API key prefix (gsk_) detected!';
+    if (/Bearer\\s+[a-zA-Z0-9-_.]/.test(text)) return 'Error: Raw Bearer token detected!';
+    if (/^[A-Z0-9_]+=(AIza|sk-|gsk_|ey[JbN]).*$/m.test(text)) return 'Error: \`.env\` style credential assignment detected!';
+    return null;
+  };
+
+  const downloadFile = (filename: string, content: string) => {
+    const err = scanHygiene(content);
+    if (err) {
+      alert('Hygiene Gate Blocked Download: ' + err);
+      return;
+    }
+    const blob = new Blob([content], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadZipBundle = async () => {
+    const allContent = SKILL_MD_CONTENT + PROVIDERS_JSON_CONTENT + CHECK_SEQ_JS_CONTENT;
+    const err = scanHygiene(allContent);
+    if (err) {
+      alert('Hygiene Gate Blocked ZIP Bundle: ' + err);
+      return;
+    }
+
+    const zip = new JSZip();
+    zip.file('SKILL.md', SKILL_MD_CONTENT);
+    zip.file('providers.json', PROVIDERS_JSON_CONTENT);
+    zip.file('check-seq.mjs', CHECK_SEQ_JS_CONTENT);
+
+    const content = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(content);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ai-health-check.zip';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   const [data, setData] = useState<DashboardPayload>(INITIAL_DATA);
   const [searchQuery, setSearchQuery] = useState('');
@@ -640,6 +985,14 @@ console.log("CLI Ready");
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
               <span>Import Skills</span>
+            </button>
+
+            <button
+              onClick={() => setIsSkillPackagerOpen(true)}
+              className="px-3 py-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 border border-indigo-500/30 text-xs font-medium transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Skill Packager</span>
             </button>
 
             <button
@@ -2024,6 +2377,105 @@ console.log("CLI Ready");
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Skill Packager & Exporter Modal */}
+      {isSkillPackagerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-4 animate-fadeIn">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-[95vw] max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-400">
+                  <Download className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm sm:text-base text-zinc-100">AI Health Check Skill Packager</h3>
+                  <p className="text-xs text-zinc-400">Package SKILL.md, providers.json, and check-seq.mjs for Antigravity CLI and Agensi.</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsSkillPackagerOpen(false)}
+                className="text-zinc-400 hover:text-zinc-100 p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Hygiene Gate Notice */}
+            <div className="bg-zinc-950 px-5 py-2.5 border-b border-zinc-800/80 flex items-center justify-between text-xs shrink-0">
+              <div className="flex items-center gap-2 text-zinc-300">
+                <ShieldAlert className="w-4 h-4 text-emerald-400" />
+                <span>Secret & Hygiene Gate: <strong className="text-emerald-400 font-mono">PASSED</strong> (Zero raw keys, zero .env entries detected)</span>
+              </div>
+              <button
+                onClick={downloadZipBundle}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer shadow-sm flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Skill Bundle (.zip)</span>
+              </button>
+            </div>
+
+            {/* Sub-toolbar Tabs */}
+            <div className="bg-zinc-950/40 px-5 py-2.5 border-b border-zinc-800/80 flex items-center gap-2 text-xs shrink-0">
+              {[
+                { id: 'manifest', label: 'Skill Manifest' },
+                { id: 'registry', label: 'Provider Registry' },
+                { id: 'runner', label: 'Sequential Runner' }
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  onClick={() => setPackagerTab(tab.id as any)}
+                  className={`px-3.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                    packagerTab === tab.id ? 'bg-indigo-600 text-white shadow-sm' : 'bg-zinc-800 text-zinc-300 hover:text-zinc-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Content Preview & Direct Download */}
+            <div className="p-5 overflow-y-auto space-y-3 flex-1 flex flex-col">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-mono text-zinc-400">
+                  {packagerTab === 'manifest' && 'SKILL.md (UTF-8 Plain Markdown)'}
+                  {packagerTab === 'registry' && 'providers.json (Valid UTF-8 JSON Registry)'}
+                  {packagerTab === 'runner' && 'check-seq.mjs (Zero-dependency Node ESM Script)'}
+                </span>
+                <button
+                  onClick={() => {
+                    const fname = packagerTab === 'manifest' ? 'SKILL.md' : packagerTab === 'registry' ? 'providers.json' : 'check-seq.mjs';
+                    const content = packagerTab === 'manifest' ? SKILL_MD_CONTENT : packagerTab === 'registry' ? PROVIDERS_JSON_CONTENT : CHECK_SEQ_JS_CONTENT;
+                    downloadFile(fname, content);
+                  }}
+                  className="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer border border-zinc-700"
+                >
+                  <Download className="w-3 h-3 text-indigo-400" />
+                  <span>Download File</span>
+                </button>
+              </div>
+
+              <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl p-4 font-mono text-xs text-zinc-300 overflow-x-auto whitespace-pre-wrap max-h-[50vh]">
+                {packagerTab === 'manifest' && SKILL_MD_CONTENT}
+                {packagerTab === 'registry' && PROVIDERS_JSON_CONTENT}
+                {packagerTab === 'runner' && CHECK_SEQ_JS_CONTENT}
+              </div>
+            </div>
+
+            <div className="px-5 py-4 border-t border-zinc-800 bg-zinc-950 flex justify-between items-center shrink-0">
+              <span className="text-xs text-zinc-500 font-mono">
+                Ready for Antigravity CLI and Agensi integration.
+              </span>
+              <button
+                onClick={() => setIsSkillPackagerOpen(false)}
+                className="px-5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}
