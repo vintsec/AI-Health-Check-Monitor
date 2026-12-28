@@ -100,14 +100,14 @@ description: Multi-provider LLM API health check monitor and sequential runner f
 
 ## Security & Secret Hygiene Rules
 1. **Never hardcode API keys or secrets** in scripts or checked-in code.
-2. **Read keys from local environment variables** or securely load them via \`--env-file\` (e.g. \`.env\`).
+2. **Read keys from local environment variables** or securely load them via \`--env-file\` (e.g. \`--env-file /tmp/fake.env\`).
 3. **Never paste live API keys or tokens into chat** or LLM prompt windows.
-4. **Separate \`skipped\` from \`failing\`**: Endpoints without configured keys are categorized as \`skipped\` or \`missing_key\`, distinct from active runtime failures (\`quota_429\`, \`auth_401_403\`, \`outage_5xx\`, \`network_error\`).
+4. **Separate \`skipped\` from \`failing\`**: Endpoints without configured keys or with \`REPLACE_\` URLs are categorized as \`skipped\` or \`missing_key\`, distinct from active runtime failures (\`401\`, \`403\`, \`429\`, \`5xx\`, \`network_error\`).
 
 ## Dry-Run & Paced Spot-Check Commands
-Run the sequential health check runner with live API calls and 100ms pacing:
+Run the sequential health check runner with live API calls and 1500ms pacing:
 \`\`\`bash
-node check-seq.mjs --live --delay-ms=100
+node check-seq.mjs --live --delay-ms 1500
 \`\`\`
 
 Target specific providers:
@@ -115,9 +115,9 @@ Target specific providers:
 node check-seq.mjs --live --providers groq,openai,gemini
 \`\`\`
 
-Load from a custom \`.env\` file:
+Load from a custom env file (kept outside the skill folder):
 \`\`\`bash
-node check-seq.mjs --live --env-file=.env.production
+node check-seq.mjs --live --env-file /tmp/fake.env
 \`\`\`
 `;
 
@@ -126,75 +126,75 @@ const PROVIDERS_JSON_CONTENT = JSON.stringify([
     "id": "groq",
     "name": "Groq",
     "family": "frontier",
-    "defaultModel": "llama-3.1-8b-instant",
-    "baseUrl": "https://api.groq.com/openai/v1/chat/completions",
+    "model": "llama-3.1-8b-instant",
+    "url": "https://api.groq.com/openai/v1/chat/completions",
     "modelsEndpoint": "https://api.groq.com/openai/v1/models",
-    "envKeyName": "GROQ_API_KEY",
+    "env": "GROQ_API_KEY",
     "kind": "openai_compat",
-    "authHeader": "bearer"
+    "authMode": "bearer"
   },
   {
     "id": "openrouter",
     "name": "OpenRouter",
     "family": "gateway",
-    "defaultModel": "openrouter/free",
-    "baseUrl": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "openrouter/free",
+    "url": "https://openrouter.ai/api/v1/chat/completions",
     "modelsEndpoint": "https://openrouter.ai/api/v1/models",
-    "envKeyName": "OPENROUTER_API_KEY",
+    "env": "OPENROUTER_API_KEY",
     "kind": "openai_compat",
-    "authHeader": "bearer"
+    "authMode": "bearer"
   },
   {
     "id": "openai",
     "name": "OpenAI",
     "family": "frontier",
-    "defaultModel": "gpt-4o-mini",
-    "baseUrl": "https://api.openai.com/v1/chat/completions",
+    "model": "gpt-4o-mini",
+    "url": "https://api.openai.com/v1/chat/completions",
     "modelsEndpoint": "https://api.openai.com/v1/models",
-    "envKeyName": "OPENAI_API_KEY",
+    "env": "OPENAI_API_KEY",
     "kind": "openai_compat",
-    "authHeader": "bearer"
+    "authMode": "bearer"
   },
   {
     "id": "anthropic",
     "name": "Anthropic",
     "family": "frontier",
-    "defaultModel": "claude-3-5-sonnet-20241022",
-    "baseUrl": "https://api.anthropic.com/v1/messages",
-    "envKeyName": "ANTHROPIC_API_KEY",
+    "model": "claude-3-5-sonnet-20241022",
+    "url": "https://api.anthropic.com/v1/messages",
+    "env": "ANTHROPIC_API_KEY",
     "kind": "anthropic",
-    "authHeader": "x-api-key"
+    "authMode": "x-api-key"
   },
   {
     "id": "gemini",
     "name": "Google AI Studio (Gemini)",
     "family": "frontier",
-    "defaultModel": "gemini-3.5-flash-lite",
-    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-    "envKeyName": "GEMINI_API_KEY",
+    "model": "gemini-3.5-flash-lite",
+    "url": "https://generativelanguage.googleapis.com/v1beta",
+    "env": "GEMINI_API_KEY",
     "kind": "gemini",
-    "authHeader": "none"
+    "authMode": "none"
   },
   {
     "id": "cohere",
     "name": "Cohere",
     "family": "frontier",
-    "defaultModel": "command",
-    "baseUrl": "https://api.cohere.com/v1/chat",
+    "model": "command",
+    "url": "https://api.cohere.com/v1/chat",
     "modelsEndpoint": "https://api.cohere.com/v1/models",
-    "envKeyName": "COHERE_API_KEY",
+    "env": "COHERE_API_KEY",
     "kind": "cohere",
-    "authHeader": "bearer"
+    "authMode": "bearer"
   },
   {
     "id": "custom-gateway",
     "name": "Custom Gateway",
     "family": "gateway",
-    "defaultModel": "default-model",
-    "baseUrl": "https://REPLACE_WITH_GATEWAY_URL/v1/chat/completions",
-    "envKeyName": "CUSTOM_GATEWAY_API_KEY",
+    "model": "default-model",
+    "url": "https://REPLACE_WITH_GATEWAY_URL/v1/chat/completions",
+    "env": "CUSTOM_GATEWAY_API_KEY",
     "kind": "openai_compat",
-    "authHeader": "bearer"
+    "authMode": "bearer"
   }
 ], null, 2);
 
@@ -223,9 +223,9 @@ const CHECK_SEQ_JS_CONTENT = [
   "    .replace(/Bearer\\s+[a-zA-Z0-9-_.]+/gi, 'Bearer [REDACTED_TOKEN]');",
   "}",
   "",
-  "function determineState(ok, status, hasKey, errorText, baseUrl, authHeader) {",
-  "  if (authHeader !== 'none' && (!hasKey || (baseUrl && baseUrl.includes('YOUR_')))) return 'missing_key';",
-  "  if (baseUrl && (baseUrl.startsWith('https://YOUR_') || baseUrl.includes('REPLACE_WITH_GATEWAY_URL'))) return 'skipped';",
+  "function determineState(ok, status, hasKey, errorText, url, authMode) {",
+  "  if (authMode !== 'none' && (!hasKey || (url && url.includes('YOUR_')))) return 'missing_key';",
+  "  if (url && (url.startsWith('https://YOUR_') || url.includes('REPLACE_'))) return 'skipped';",
   "  if (ok) return 'configured';",
   "  if (status === 429) return 'quota_429';",
   "  if (status === 401 || status === 403) return 'auth_401_403';",
@@ -291,11 +291,12 @@ const CHECK_SEQ_JS_CONTENT = [
   "  console.log('\\n🚀 Starting AI Health Check (' + providersToTest.length + ' providers)... [Live: ' + isLive + ']\\n');",
   "",
   "  for (const def of providersToTest) {",
-  "    const rawKey = process.env[def.envKeyName] || '';",
-  "    const hasKey = def.authHeader === 'none' || Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));",
+  "    const rawKey = process.env[def.env] || '';",
+  "    const authMode = def.authMode || 'bearer';",
+  "    const hasKey = authMode === 'none' || Boolean(rawKey && rawKey.trim() && !rawKey.includes('REPLACE_') && !rawKey.includes('YOUR_'));",
   "    const masked = maskKey(rawKey);",
-  "    const targetUrl = def.baseUrl;",
-  "    const model = def.defaultModel;",
+  "    const targetUrl = def.url;",
+  "    const model = def.model;",
   "",
   "    if (!isLive || !hasKey || targetUrl.includes('REPLACE_') || targetUrl.includes('YOUR_')) {",
   "      const state = (!hasKey || targetUrl.includes('REPLACE_')) ? 'skipped' : 'missing_key';",
@@ -311,9 +312,9 @@ const CHECK_SEQ_JS_CONTENT = [
   "      let headers = { 'Content-Type': 'application/json' };",
   "      let body = {};",
   "",
-  "      if (def.authHeader === 'bearer' && rawKey) {",
+  "      if (authMode === 'bearer' && rawKey) {",
   "        headers['Authorization'] = 'Bearer ' + rawKey;",
-  "      } else if (def.authHeader === 'x-api-key' && rawKey) {",
+  "      } else if (authMode === 'x-api-key' && rawKey) {",
   "        headers['x-api-key'] = rawKey;",
   "      }",
   "",
@@ -338,7 +339,7 @@ const CHECK_SEQ_JS_CONTENT = [
   "        const ok = resp.ok;",
   "        const status = resp.status;",
   "        const text = await resp.text();",
-  "        const state = determineState(ok, status, hasKey, text, targetUrl, def.authHeader);",
+  "        const state = determineState(ok, status, hasKey, text, targetUrl, authMode);",
   "        console.log('[' + (ok ? 'OK' : 'FAIL') + '] ' + def.name.padEnd(25) + ' -> Status: ' + status + ' | Latency: ' + latencyMs + 'ms | State: ' + state);",
   "        if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));",
   "        continue;",
@@ -358,7 +359,7 @@ const CHECK_SEQ_JS_CONTENT = [
   "      const respText = await resp.text();",
   "      const ok = resp.ok;",
   "      const status = resp.status;",
-  "      const state = determineState(ok, status, hasKey, respText, targetUrl, def.authHeader);",
+  "      const state = determineState(ok, status, hasKey, respText, targetUrl, authMode);",
   "",
   "      console.log('[' + (ok ? 'OK' : 'FAIL') + '] ' + def.name.padEnd(25) + ' -> Status: ' + status + ' | Latency: ' + latencyMs + 'ms | State: ' + state);",
   "    } catch (err) {",
@@ -378,7 +379,7 @@ const CHECK_SEQ_JS_CONTENT = [
   "  console.log('\\n========================================\\nDone.\\n========================================\\n');",
   "}",
   "main().catch(err => { console.error('Fatal error:', err); process.exit(1); });",
-].join("\\n");
+].join('\n');
 
 export default function App() {
   const [customProviders, setCustomProviders] = useState<ProviderDefinition[]>([]);
